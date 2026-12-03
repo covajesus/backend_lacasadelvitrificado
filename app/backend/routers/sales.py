@@ -21,7 +21,13 @@ sales = APIRouter(
 
 @sales.post("/")
 def index(sale_inputs: SaleList, session_user: UserLogin = Depends(get_current_active_user), db: Session = Depends(get_db)):
-    data = SaleClass(db).get_all(sale_inputs.rol_id, sale_inputs.rut, sale_inputs.page)
+    data = SaleClass(db).get_all(
+        sale_inputs.rol_id,
+        sale_inputs.rut,
+        sale_inputs.page,
+        identification_number=sale_inputs.identification_number,
+        social_reason=sale_inputs.social_reason,
+    )
 
     return {"message": data}
 
@@ -123,20 +129,25 @@ def send_dte(db: Session = Depends(get_db)):
     try:
         from sqlalchemy import or_
         
-        # Buscar todas las ventas con status_id en [2, 4, 5], folio = 0/null/vacío y dte_status_id = 1
+        # Priorizar pedidos nuevos; el cron se dispara seguido y SimpleFactura limita ~2 req/s
+        import time
+
         sales = (
             db.query(SaleModel)
             .filter(SaleModel.status_id.in_([2, 4, 5]))
             .filter(SaleModel.dte_status_id == 1)
+            .filter(SaleModel.dte_type_id.in_([1, 2, 33, 39]))
             .filter(or_(
                 SaleModel.folio == 0,
                 SaleModel.folio.is_(None),
                 SaleModel.folio == ""
             ))
+            .order_by(SaleModel.id.desc())
+            .limit(2)
             .all()
         )
         
-        print(f"[SEND_DTE] Total de ventas con status_id en [2,4,5], dte_status_id=1 y sin folio encontradas: {len(sales)}")
+        print(f"[SEND_DTE] Ventas a procesar en esta corrida (máx 2, más recientes primero): {len(sales)}")
         
         if not sales:
             return {
@@ -157,8 +168,11 @@ def send_dte(db: Session = Depends(get_db)):
         
         whatsapp = WhatsappClass(db)
         
-        for sale in sales:
+        for idx, sale in enumerate(sales):
             try:
+                if idx > 0:
+                    time.sleep(1.2)  # evitar 429 quota SimpleFactura (máx 2/s)
+
                 processed_count += 1
                 print(f"[SEND_DTE] Procesando venta {sale.id}: status_id={sale.status_id}, dte_status_id={sale.dte_status_id}, dte_type_id={sale.dte_type_id}, folio={sale.folio}")
                 print(f"[SEND_DTE] Venta {sale.id} requiere DTE (dte_status_id=1). dte_type_id={sale.dte_type_id}")

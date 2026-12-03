@@ -96,6 +96,8 @@ class SaleList(BaseModel):
     page: int
     rol_id: int
     rut: str
+    identification_number: Optional[str] = None
+    social_reason: Optional[str] = None
 
 class UnitMeasureList(BaseModel):
     page: int

@@ -343,7 +343,15 @@ class SaleClass:
             return internal_totals
         return subtotal, tax, total
 
-    def get_all(self, rol_id = None, rut = None, page=0, items_per_page=10):
+    def get_all(
+        self,
+        rol_id=None,
+        rut=None,
+        page=0,
+        items_per_page=10,
+        identification_number=None,
+        social_reason=None,
+    ):
         customer = self.db.query(CustomerModel).filter(CustomerModel.identification_number == rut).first()
         
         try:
@@ -358,6 +366,7 @@ class SaleClass:
                         SaleModel.status_id,
                         SaleModel.added_date,
                         CustomerModel.social_reason.label("customer_name"),
+                        CustomerModel.identification_number.label("customer_rut"),
                     )
                     .join(CustomerModel, CustomerModel.id == SaleModel.customer_id, isouter=True)
                     .order_by(SaleModel.id.desc())
@@ -374,6 +383,7 @@ class SaleClass:
                         SaleModel.status_id,
                         SaleModel.added_date,
                         CustomerModel.social_reason.label("customer_name"),
+                        CustomerModel.identification_number.label("customer_rut"),
                     )
                     .join(CustomerModel, CustomerModel.id == SaleModel.customer_id, isouter=True)
                     .filter(SaleModel.customer_id == customer.id if customer else None)
@@ -381,17 +391,45 @@ class SaleClass:
                 )
                 query = self._exclude_sample_sales(query)
 
+            if identification_number and str(identification_number).strip():
+                query = query.filter(
+                    CustomerModel.identification_number.ilike(
+                        f"%{str(identification_number).strip()}%"
+                    )
+                )
+
+            if social_reason and str(social_reason).strip():
+                query = query.filter(
+                    CustomerModel.social_reason.ilike(f"%{str(social_reason).strip()}%")
+                )
+
             if page > 0:
                 total_items = query.count()
                 total_pages = max((total_items + items_per_page - 1) // items_per_page, 1)
 
                 if page < 1 or page > total_pages:
-                    return {"status": "error", "message": "Invalid page number"}
+                    return {
+                        "status": "error",
+                        "message": "Invalid page number",
+                        "total_items": total_items,
+                        "total_pages": total_pages,
+                        "current_page": page,
+                        "items_per_page": items_per_page,
+                        "data": [],
+                    }
 
                 data = query.offset((page - 1) * items_per_page).limit(items_per_page).all()
 
                 if not data:
-                    return {"status": "error", "message": "No data found"}
+                    return {
+                        "status": "success",
+                        "message": "No data found",
+                        "total_items": total_items,
+                        "total_pages": total_pages,
+                        "current_page": page,
+                        "items_per_page": items_per_page,
+                        "data": [],
+                    }
 
                 serialized_data = []
                 for sale in data:
@@ -406,10 +444,12 @@ class SaleClass:
                         "total": total,
                         "status_id": sale.status_id,
                         "added_date": sale.added_date.strftime("%Y-%m-%d %H:%M:%S"),
-                        "customer_name": sale.customer_name
+                        "customer_name": sale.customer_name,
+                        "customer_rut": sale.customer_rut,
                     })
 
                 return {
+                    "status": "success",
                     "total_items": total_items,
                     "total_pages": total_pages,
                     "current_page": page,
@@ -433,7 +473,8 @@ class SaleClass:
                         "total": total,
                         "status_id": sale.status_id,
                         "added_date": sale.added_date.strftime("%Y-%m-%d %H:%M:%S"),
-                        "customer_name": sale.customer_name
+                        "customer_name": sale.customer_name,
+                        "customer_rut": sale.customer_rut,
                     })
 
                 return serialized_data
@@ -680,7 +721,9 @@ class SaleClass:
                 self.db.add(sale_product)
 
             if status_id in (SaleStatus.IN_PROCESS, SaleStatus.DELIVERED):
-                PromotionPricingService(self.db).record_sale_promotion_usages(new_sale.id)
+                # Admin (precio privado / kardex) y uso interno no registran usos de promoción
+                if sale_inputs.rol_id not in (1, 2):
+                    PromotionPricingService(self.db).record_sale_promotion_usages(new_sale.id)
 
             self.db.commit()
 
@@ -752,6 +795,33 @@ class SaleClass:
             self.db.rollback()
             print(f"[REVERSE] Error: {str(e)}")
             return f"Error trying to reverse inventory: {str(e)}"
+
+    def rollback_payment_acceptance(self, sale_id, clear_folio: bool = True):
+        """
+        Si se aceptó el pago pero falló el DTE: devolver inventario y dejar la venta
+        otra vez en revisión de pago (status_id=1) para reintentar.
+        """
+        reverse_result = self.reverse(sale_id)
+        sale = self.db.query(SaleModel).filter(SaleModel.id == sale_id).first()
+        if not sale:
+            return {"status": "error", "message": "Sale not found", "reverse": reverse_result}
+
+        # Permitir reprocesar inventario en un nuevo intento de aceptación
+        self.db.query(SaleProductModel).filter(SaleProductModel.sale_id == sale_id).update(
+            {
+                SaleProductModel.inventory_movement_id: None,
+                SaleProductModel.inventory_id: None,
+                SaleProductModel.lot_item_id: None,
+            },
+            synchronize_session=False,
+        )
+
+        sale.status_id = 1
+        if clear_folio:
+            sale.folio = 0
+        sale.updated_date = datetime.now()
+        self.db.commit()
+        return {"status": "success", "message": "Payment acceptance rolled back", "reverse": reverse_result}
         
     def get(self, id):
         try:
@@ -804,13 +874,15 @@ class SaleClass:
     def details(self, id):
         try:
             pricing_service = PromotionPricingService(self.db)
-            discounts_map = pricing_service.get_active_product_discounts_map()
+            # Solo usos realmente registrados en ESTA venta (no promos activas actuales)
+            sale_usages = pricing_service.get_sale_promotion_usages_by_product(id)
 
             data_query = self.db.query(
                 SaleProductModel.id,
                 SaleProductModel.product_id,
                 SaleProductModel.quantity,
                 SaleProductModel.price,
+                SaleModel.customer_id,
                 SaleModel.subtotal,
                 SaleModel.shipping_cost,
                 SaleModel.tax,
@@ -822,11 +894,23 @@ class SaleClass:
                 SaleModel.delivery_address,
                 SaleModel.added_date,
                 ProductModel.product,
+                ProductModel.short_description,
                 CustomerModel.social_reason.label("customer_name")
             ).join(SaleModel, SaleModel.id == SaleProductModel.sale_id, isouter=True).join(ProductModel, ProductModel.id == SaleProductModel.product_id, isouter=True).join(CustomerModel, CustomerModel.id == SaleModel.customer_id, isouter=True).filter(SaleModel.id == id).all()
 
             if not data_query:
                 return {"error": "No se encontraron datos para el campo especificado."}
+
+            customer_id = data_query[0].customer_id
+            customer_discounts = {}
+            if customer_id:
+                from app.backend.db.models import CustomerProductDiscountModel
+                for row in (
+                    self.db.query(CustomerProductDiscountModel)
+                    .filter(CustomerProductDiscountModel.customer_id == int(customer_id))
+                    .all()
+                ):
+                    customer_discounts[int(row.product_id)] = float(row.discount_percentage or 0)
             
             unit_sale_items = self._unit_sale_items_for_sale_id(id)
             unit_sale_queues = {}
@@ -870,11 +954,15 @@ class SaleClass:
 
                 qty_item = us_item or iu_item
 
+                # Precio cobrado a ESTE cliente (ya incluye descuento/promo del momento de la venta)
+                charged = float(data.price or 0)
+
                 sale_details = {
                     "id": data.id,
                     "product_id": data.product_id,
                     "quantity": data.quantity,
-                    "price": data.price,
+                    "price": charged,
+                    "customer_unit_price": charged,
                     "is_unit_sale_order": is_unit_sale_order,
                     "is_internal_use_order": is_internal_use_order,
                     "is_unit_sale": us_item is not None,
@@ -894,16 +982,36 @@ class SaleClass:
                     "delivery_address": data.delivery_address,
                     "added_date": data.added_date.strftime("%d-%m-%Y %H:%M:%S"),
                     "product": data.product,
+                    "short_description": data.short_description or "",
                     "customer_name": data.customer_name
                 }
 
-                if data.product_id:
-                    promo = discounts_map.get(int(data.product_id))
-                    if promo:
-                        sale_details["has_product_promotion"] = True
-                        sale_details["promotion_discount_percent"] = promo["discount_percent"]
-                        sale_details["public_sale_price_original"] = promo["original_price"]
-                        sale_details["public_sale_price"] = promo["promotional_price"]
+                if data.product_id and not is_internal_use_order:
+                    usage = sale_usages.get(int(data.product_id))
+                    cust_disc = customer_discounts.get(int(data.product_id), 0.0)
+                    list_price = float(pricing_service.get_product_public_price(int(data.product_id)) or 0)
+
+                    # Promo aplicada en esta venta
+                    if usage:
+                        promo_price = float(usage["promotional_price"] or 0)
+                        original = float(usage["original_price"] or 0)
+                        if promo_price > 0 and abs(charged - promo_price) <= 1:
+                            sale_details["has_product_promotion"] = True
+                            sale_details["promotion_discount_percent"] = usage["discount_percent"]
+                            sale_details["public_sale_price_original"] = original
+                            sale_details["public_sale_price"] = promo_price
+
+                    # Descuento particular del cliente (precio cobrado < lista)
+                    if cust_disc > 0:
+                        sale_details["has_customer_discount"] = True
+                        sale_details["customer_discount_percent"] = cust_disc
+                        if list_price > 0 and list_price > charged + 1:
+                            sale_details["public_sale_price_original"] = sale_details.get(
+                                "public_sale_price_original", list_price
+                            )
+                    elif list_price > 0 and list_price > charged + 1 and not sale_details.get("has_product_promotion"):
+                        # Precio especial distinto a lista aunque no haya % en tabla
+                        sale_details["public_sale_price_original"] = list_price
 
                 sale_data.append(sale_details)
 

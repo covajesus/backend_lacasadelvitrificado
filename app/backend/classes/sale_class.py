@@ -343,7 +343,15 @@ class SaleClass:
             return internal_totals
         return subtotal, tax, total
 
-    def get_all(self, rol_id = None, rut = None, page=0, items_per_page=10):
+    def get_all(
+        self,
+        rol_id=None,
+        rut=None,
+        page=0,
+        items_per_page=10,
+        identification_number=None,
+        social_reason=None,
+    ):
         customer = self.db.query(CustomerModel).filter(CustomerModel.identification_number == rut).first()
         
         try:
@@ -358,6 +366,7 @@ class SaleClass:
                         SaleModel.status_id,
                         SaleModel.added_date,
                         CustomerModel.social_reason.label("customer_name"),
+                        CustomerModel.identification_number.label("customer_rut"),
                     )
                     .join(CustomerModel, CustomerModel.id == SaleModel.customer_id, isouter=True)
                     .order_by(SaleModel.id.desc())
@@ -374,6 +383,7 @@ class SaleClass:
                         SaleModel.status_id,
                         SaleModel.added_date,
                         CustomerModel.social_reason.label("customer_name"),
+                        CustomerModel.identification_number.label("customer_rut"),
                     )
                     .join(CustomerModel, CustomerModel.id == SaleModel.customer_id, isouter=True)
                     .filter(SaleModel.customer_id == customer.id if customer else None)
@@ -381,17 +391,45 @@ class SaleClass:
                 )
                 query = self._exclude_sample_sales(query)
 
+            if identification_number and str(identification_number).strip():
+                query = query.filter(
+                    CustomerModel.identification_number.ilike(
+                        f"%{str(identification_number).strip()}%"
+                    )
+                )
+
+            if social_reason and str(social_reason).strip():
+                query = query.filter(
+                    CustomerModel.social_reason.ilike(f"%{str(social_reason).strip()}%")
+                )
+
             if page > 0:
                 total_items = query.count()
                 total_pages = max((total_items + items_per_page - 1) // items_per_page, 1)
 
                 if page < 1 or page > total_pages:
-                    return {"status": "error", "message": "Invalid page number"}
+                    return {
+                        "status": "error",
+                        "message": "Invalid page number",
+                        "total_items": total_items,
+                        "total_pages": total_pages,
+                        "current_page": page,
+                        "items_per_page": items_per_page,
+                        "data": [],
+                    }
 
                 data = query.offset((page - 1) * items_per_page).limit(items_per_page).all()
 
                 if not data:
-                    return {"status": "error", "message": "No data found"}
+                    return {
+                        "status": "success",
+                        "message": "No data found",
+                        "total_items": total_items,
+                        "total_pages": total_pages,
+                        "current_page": page,
+                        "items_per_page": items_per_page,
+                        "data": [],
+                    }
 
                 serialized_data = []
                 for sale in data:
@@ -406,10 +444,12 @@ class SaleClass:
                         "total": total,
                         "status_id": sale.status_id,
                         "added_date": sale.added_date.strftime("%Y-%m-%d %H:%M:%S"),
-                        "customer_name": sale.customer_name
+                        "customer_name": sale.customer_name,
+                        "customer_rut": sale.customer_rut,
                     })
 
                 return {
+                    "status": "success",
                     "total_items": total_items,
                     "total_pages": total_pages,
                     "current_page": page,
@@ -433,7 +473,8 @@ class SaleClass:
                         "total": total,
                         "status_id": sale.status_id,
                         "added_date": sale.added_date.strftime("%Y-%m-%d %H:%M:%S"),
-                        "customer_name": sale.customer_name
+                        "customer_name": sale.customer_name,
+                        "customer_rut": sale.customer_rut,
                     })
 
                 return serialized_data
@@ -754,6 +795,33 @@ class SaleClass:
             self.db.rollback()
             print(f"[REVERSE] Error: {str(e)}")
             return f"Error trying to reverse inventory: {str(e)}"
+
+    def rollback_payment_acceptance(self, sale_id, clear_folio: bool = True):
+        """
+        Si se aceptó el pago pero falló el DTE: devolver inventario y dejar la venta
+        otra vez en revisión de pago (status_id=1) para reintentar.
+        """
+        reverse_result = self.reverse(sale_id)
+        sale = self.db.query(SaleModel).filter(SaleModel.id == sale_id).first()
+        if not sale:
+            return {"status": "error", "message": "Sale not found", "reverse": reverse_result}
+
+        # Permitir reprocesar inventario en un nuevo intento de aceptación
+        self.db.query(SaleProductModel).filter(SaleProductModel.sale_id == sale_id).update(
+            {
+                SaleProductModel.inventory_movement_id: None,
+                SaleProductModel.inventory_id: None,
+                SaleProductModel.lot_item_id: None,
+            },
+            synchronize_session=False,
+        )
+
+        sale.status_id = 1
+        if clear_folio:
+            sale.folio = 0
+        sale.updated_date = datetime.now()
+        self.db.commit()
+        return {"status": "success", "message": "Payment acceptance rolled back", "reverse": reverse_result}
         
     def get(self, id):
         try:
