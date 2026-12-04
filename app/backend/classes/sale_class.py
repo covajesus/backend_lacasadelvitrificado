@@ -608,14 +608,27 @@ class SaleClass:
                     "message": f"Stock insuficiente para los productos: {', '.join(failed_products)}"
                 }
 
+            customer_data = (
+                self.db.query(CustomerModel)
+                .filter(CustomerModel.identification_number == sale_inputs.customer_rut)
+                .first()
+            )
+            # Admin (1/2) con cliente real → pedido en revisión de pago.
+            # Admin sin cliente (checkout tienda interno) → cliente genérico entregado.
+            admin_for_customer = False
             if sale_inputs.rol_id == 1 or sale_inputs.rol_id == 2:
-                customer_id = 1
-                status_id = 4
+                if customer_data and customer_data.id:
+                    customer_id = customer_data.id
+                    status_id = 1
+                    admin_for_customer = True
+                else:
+                    customer_id = 1
+                    status_id = 4
             else:
-                customer_data = self.db.query(CustomerModel).filter(CustomerModel.identification_number == sale_inputs.customer_rut).first()
                 if not customer_data:
                     customer_id = 0
-                customer_id = customer_data.id
+                else:
+                    customer_id = customer_data.id
                 status_id = 1  # Pendiente / revisión de pago (hasta aceptar en ERP; status 2 descuenta stock)
 
             # Obtener shipping_cost desde settings
@@ -649,8 +662,8 @@ class SaleClass:
                 if coupon_validation.get('status') != 'success':
                     return coupon_validation
             
-            # Calcular total basado en costos del kardex si el rol es 1 o 2
-            if sale_inputs.rol_id == 1 or sale_inputs.rol_id == 2:
+            # Kardex solo para venta interna admin; pedido admin→cliente usa precios del carrito
+            if (sale_inputs.rol_id == 1 or sale_inputs.rol_id == 2) and not admin_for_customer:
                 subtotal, tax, total = self.calculate_kardex_based_total(sale_inputs.cart)
             else:
                 subtotal = sale_inputs.subtotal
@@ -699,14 +712,11 @@ class SaleClass:
             # El procesamiento de inventario se hará al aceptar el pago
             for item in sale_inputs.cart:
                 # Determinar precio según el rol
-                if sale_inputs.rol_id == 1 or sale_inputs.rol_id == 2:
-                    # Para roles 1 y 2, obtener costo del kardex
+                if (sale_inputs.rol_id == 1 or sale_inputs.rol_id == 2) and not admin_for_customer:
+                    # Venta interna admin: costo del kardex
                     price = average_unit_cost_for_product(self.db, item.id)
                 else:
-                    if sale_inputs.rol_id == 2:
-                        price = item.private_sale_price
-                    else:
-                        price = item.public_sale_price
+                    price = item.public_sale_price or item.private_sale_price or 0
                 
                 # Crear registro de producto vendido sin procesar inventario aún
                 sale_product = SaleProductModel(
