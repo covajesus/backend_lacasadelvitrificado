@@ -351,6 +351,7 @@ class SaleClass:
         items_per_page=10,
         identification_number=None,
         social_reason=None,
+        delivery_address=None,
     ):
         customer = self.db.query(CustomerModel).filter(CustomerModel.identification_number == rut).first()
         
@@ -365,6 +366,7 @@ class SaleClass:
                         SaleModel.total,
                         SaleModel.status_id,
                         SaleModel.added_date,
+                        SaleModel.delivery_address,
                         CustomerModel.social_reason.label("customer_name"),
                         CustomerModel.identification_number.label("customer_rut"),
                     )
@@ -382,6 +384,7 @@ class SaleClass:
                         SaleModel.total,
                         SaleModel.status_id,
                         SaleModel.added_date,
+                        SaleModel.delivery_address,
                         CustomerModel.social_reason.label("customer_name"),
                         CustomerModel.identification_number.label("customer_rut"),
                     )
@@ -401,6 +404,11 @@ class SaleClass:
             if social_reason and str(social_reason).strip():
                 query = query.filter(
                     CustomerModel.social_reason.ilike(f"%{str(social_reason).strip()}%")
+                )
+
+            if delivery_address and str(delivery_address).strip():
+                query = query.filter(
+                    SaleModel.delivery_address.ilike(f"%{str(delivery_address).strip()}%")
                 )
 
             if page > 0:
@@ -446,6 +454,7 @@ class SaleClass:
                         "added_date": sale.added_date.strftime("%Y-%m-%d %H:%M:%S"),
                         "customer_name": sale.customer_name,
                         "customer_rut": sale.customer_rut,
+                        "delivery_address": sale.delivery_address or "",
                     })
 
                 return {
@@ -475,6 +484,7 @@ class SaleClass:
                         "added_date": sale.added_date.strftime("%Y-%m-%d %H:%M:%S"),
                         "customer_name": sale.customer_name,
                         "customer_rut": sale.customer_rut,
+                        "delivery_address": sale.delivery_address or "",
                     })
 
                 return serialized_data
