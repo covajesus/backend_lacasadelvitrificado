@@ -28,6 +28,7 @@ def index(sale_inputs: SaleList, session_user: UserLogin = Depends(get_current_a
         identification_number=sale_inputs.identification_number,
         social_reason=sale_inputs.social_reason,
         delivery_address=sale_inputs.delivery_address,
+        status_id=sale_inputs.status_id,
     )
 
     return {"message": data}

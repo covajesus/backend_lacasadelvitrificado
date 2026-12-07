@@ -99,6 +99,7 @@ class SaleList(BaseModel):
     identification_number: Optional[str] = None
     social_reason: Optional[str] = None
     delivery_address: Optional[str] = None
+    status_id: Optional[int] = None
 
 class UnitMeasureList(BaseModel):
     page: int

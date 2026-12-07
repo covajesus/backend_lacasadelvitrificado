@@ -352,6 +352,7 @@ class SaleClass:
         identification_number=None,
         social_reason=None,
         delivery_address=None,
+        status_id=None,
     ):
         customer = self.db.query(CustomerModel).filter(CustomerModel.identification_number == rut).first()
         
@@ -410,6 +411,9 @@ class SaleClass:
                 query = query.filter(
                     SaleModel.delivery_address.ilike(f"%{str(delivery_address).strip()}%")
                 )
+
+            if status_id:
+                query = query.filter(SaleModel.status_id == int(status_id))
 
             if page > 0:
                 total_items = query.count()
