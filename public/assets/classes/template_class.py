@@ -1231,7 +1231,7 @@ class TemplateClass:
             .all()
         )
         sale_signature = sorted(
-            (int(product_id or 0), int(quantity or 0))
+            (int(product_id or 0), int(float(quantity or 0)))
             for product_id, quantity in sale_products
         )
         if not sale_signature:
@@ -1255,7 +1255,7 @@ class TemplateClass:
                 .all()
             )
             budget_signature = sorted(
-                (int(product_id or 0), int(quantity or 0))
+                (int(product_id or 0), int(float(quantity or 0)))
                 for product_id, quantity in budget_products
             )
             if budget_signature != sale_signature:

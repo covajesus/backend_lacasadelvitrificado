@@ -2662,12 +2662,12 @@ class WhatsappClass:
     def _build_credit_sale_pdf_bytes(self, sale_id: int) -> bytes | None:
         from app.backend.classes.template_class import TemplateClass
 
-        template = TemplateClass(self.db)
-        html_pdf = template.generate_credit_sale_pdf_html(sale_id)
-        if not (html_pdf or "").strip():
-            print(f"[WHATSAPP] No se pudo armar el HTML del pedido a crédito {sale_id}")
-            return None
         try:
+            template = TemplateClass(self.db)
+            html_pdf = template.generate_credit_sale_pdf_html(sale_id)
+            if not (html_pdf or "").strip():
+                print(f"[WHATSAPP] No se pudo armar el HTML del pedido a crédito {sale_id}")
+                return None
             return template.html_to_pdf_bytes(html_pdf, quote_layout=True)
         except Exception as pdf_error:
             print(f"[WHATSAPP] Error al generar PDF del pedido a crédito {sale_id}: {pdf_error}")
@@ -2689,15 +2689,20 @@ class WhatsappClass:
     ):
         url = "https://graph.facebook.com/v22.0/790586727468909/messages"
         token = os.getenv("META_TOKEN")
+        recipient = self._whatsapp_recipient(phone) or re.sub(r"[^\d]", "", str(phone or ""))
+        products_text = (self._clean_text_for_whatsapp(products_text) or "Sin productos")[:900]
+        if not recipient:
+            print(f"[WHATSAPP] No se envió revision_presupuesto {document_number}: teléfono inválido")
+            return SimpleNamespace(status_code=0, error_message="El celular no es válido para WhatsApp")
         media_id = self._upload_whatsapp_pdf(pdf_bytes, pdf_filename) if pdf_bytes else None
         if not media_id:
             print(f"[WHATSAPP] No se envió revision_presupuesto {document_number}: falta el PDF")
-            return None
+            return SimpleNamespace(status_code=0, error_message="No se pudo generar el PDF del presupuesto")
 
-        total_formatted = f"{int(total or 0):,}".replace(",", ".")
+        total_formatted = f"{int(float(total or 0)):,}".replace(",", ".")
         payload = {
             "messaging_product": "whatsapp",
-            "to": phone,
+            "to": recipient,
             "type": "template",
             "template": {
                 "name": "revision_presupuesto",
@@ -2748,8 +2753,13 @@ class WhatsappClass:
             "Content-Type": "application/json"
         }
 
-        response = requests.post(url, json=payload, headers=headers)
-        response_data = response.json()
+        try:
+            response = requests.post(url, json=payload, headers=headers, timeout=60)
+            response_data = response.json() if response.content else {}
+        except Exception as send_error:
+            print(f"[WHATSAPP] Error enviando revision_presupuesto {document_number}: {send_error}")
+            return SimpleNamespace(status_code=0, error_message="No se pudo enviar el WhatsApp")
+
         print(f"[WHATSAPP] Response: {response_data}")
 
         if response.status_code == 200 and "messages" in response_data:
@@ -2757,14 +2767,19 @@ class WhatsappClass:
             if message_id:
                 self._save_message(
                     message_id=message_id,
-                    recipient_phone=phone,
+                    recipient_phone=recipient,
                     message_type="template",
                     template_name="revision_presupuesto",
                     status="sent",
                     budget_id=budget_id,
                     sale_id=sale_id,
                 )
+            return response
 
+        meta_error = ""
+        if isinstance(response_data, dict):
+            meta_error = str((response_data.get("error") or {}).get("message") or "").strip()
+        response.error_message = meta_error or "No se pudo enviar el WhatsApp"
         return response
 
     def review_credit_sale(self, sale_id: int):
@@ -2803,50 +2818,58 @@ class WhatsappClass:
             total=int(sale.total or 0),
             products_text=products_text,
             pdf_bytes=self._build_credit_sale_pdf_bytes(sale_id),
-            pdf_filename=f"presupuesto_{sale_id}.pdf",
+            pdf_filename=f"presupuesto_{document_number}.pdf",
             accept_payload=f"accept_credit_{sale_id}",
             reject_payload=f"reject_credit_{sale_id}",
             budget_id=document_number if document_number != sale_id else None,
             sale_id=sale_id,
         )
 
-    def resend_credit_quote(self, sale_id: int, phone: str):
+    def resend_credit_quote(self, sale_id: int, phone: str, pdf_bytes: bytes | None = None):
         """Reenvía el presupuesto a crédito con la plantilla revision_presupuesto."""
         from app.backend.core.constants import SaleStatus
 
-        sale = self.db.query(SaleModel).filter(SaleModel.id == sale_id).first()
-        if not sale or int(sale.status_id or 0) != SaleStatus.CREDIT:
-            return None
+        try:
+            sale = self.db.query(SaleModel).filter(SaleModel.id == sale_id).first()
+            if not sale or int(sale.status_id or 0) != SaleStatus.CREDIT:
+                return SimpleNamespace(status_code=0, error_message="Solo se pueden reenviar pedidos a crédito")
 
-        recipient = self._whatsapp_recipient(phone)
-        if not recipient:
-            return None
+            recipient = self._whatsapp_recipient(phone)
+            if not recipient:
+                return SimpleNamespace(status_code=0, error_message="El celular no es válido para WhatsApp")
 
-        products = (
-            self.db.query(ProductModel.product, SaleProductModel.quantity)
-            .join(SaleProductModel, SaleProductModel.product_id == ProductModel.id)
-            .filter(SaleProductModel.sale_id == sale_id)
-            .all()
-        )
-        products_text = ", ".join(
-            f"{self._clean_text_for_whatsapp(item.product)} x {item.quantity}"
-            for item in products
-        ) or "Sin productos"
-        from app.backend.classes.template_class import TemplateClass
+            products = (
+                self.db.query(ProductModel.product, SaleProductModel.quantity)
+                .join(SaleProductModel, SaleProductModel.product_id == ProductModel.id)
+                .filter(SaleProductModel.sale_id == sale_id)
+                .all()
+            )
+            products_text = ", ".join(
+                f"{self._clean_text_for_whatsapp(item.product)} x {int(float(item.quantity or 0))}"
+                for item in products
+            ) or "Sin productos"
+            from app.backend.classes.template_class import TemplateClass
 
-        document_number = TemplateClass(self.db).budget_id_for_credit_sale(sale_id) or sale_id
-        return self._send_review_quote_template(
-            phone=recipient,
-            document_number=document_number,
-            total=int(sale.total or 0),
-            products_text=products_text,
-            pdf_bytes=self._build_credit_sale_pdf_bytes(sale_id),
-            pdf_filename=f"presupuesto_{sale_id}.pdf",
-            accept_payload=f"accept_credit_{sale_id}",
-            reject_payload=f"reject_credit_{sale_id}",
-            budget_id=document_number if document_number != sale_id else None,
-            sale_id=sale_id,
-        )
+            try:
+                document_number = TemplateClass(self.db).budget_id_for_credit_sale(sale_id) or sale_id
+            except Exception as lookup_error:
+                print(f"[WHATSAPP] budget lookup sale {sale_id}: {lookup_error}")
+                document_number = sale_id
+            return self._send_review_quote_template(
+                phone=recipient,
+                document_number=document_number,
+                total=int(float(sale.total or 0)),
+                products_text=products_text,
+                pdf_bytes=pdf_bytes or self._build_credit_sale_pdf_bytes(sale_id),
+                pdf_filename=f"presupuesto_{document_number}.pdf",
+                accept_payload=f"accept_credit_{sale_id}",
+                reject_payload=f"reject_credit_{sale_id}",
+                budget_id=document_number if document_number != sale_id else None,
+                sale_id=sale_id,
+            )
+        except Exception as resend_error:
+            print(f"[WHATSAPP] Error reenviando presupuesto del pedido {sale_id}: {resend_error}")
+            return SimpleNamespace(status_code=0, error_message="No se pudo enviar el WhatsApp")
 
     def _handle_credit_sale_review_button(self, phone: str, payload: str):
         from app.backend.core.constants import SaleStatus
