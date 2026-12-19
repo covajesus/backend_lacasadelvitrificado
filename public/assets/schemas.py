@@ -842,5 +842,12 @@ class DteSiiStatusRequest(BaseModel):
     sale_ids: List[int]
 
 
+class CreditNoteExchangeProduct(BaseModel):
+    product_id: int
+    quantity: int
+
+
 class CreditNoteConfirmRequest(BaseModel):
     confirm: bool = True
+    action: Optional[str] = "return"
+    products: Optional[List[CreditNoteExchangeProduct]] = None

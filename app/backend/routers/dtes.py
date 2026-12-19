@@ -102,4 +102,7 @@ def generate_credit_note(
     """
     if not payload.confirm:
         raise HTTPException(status_code=400, detail="Debe confirmar la generación de la nota de crédito")
+    action = (payload.action or "return").strip().lower()
+    if action == "exchange":
+        return {"message": DteClass(db).generate_exchange(sale_id, payload.products, session_user)}
     return {"message": DteClass(db).generate_credit_note(sale_id, session_user)}

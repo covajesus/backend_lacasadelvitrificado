@@ -844,6 +844,7 @@ class DteClass:
         customer = self.db.query(CustomerModel).filter(CustomerModel.id == sale.customer_id).first()
         return {
             "sale_id": sale.id,
+            "customer_id": sale.customer_id,
             "customer_name": customer.social_reason if customer else "",
             "folio": sale.folio or 0,
             "dte_type_id": sale.dte_type_id,
@@ -1018,5 +1019,228 @@ class DteClass:
             "credit_note_folio": credit_note_folio,
             "status_id": sale.status_id,
             "inventory_returned": inventory_ok,
+            "message": message,
+        }
+
+    def _normalize_sale_dte_type_id(self, dte_type_id) -> int:
+        return 1 if self._sii_dte_type_code(dte_type_id) == 39 else 2
+
+    def _latest_public_sale_price(self, product_id: int) -> float:
+        price = (
+            self.db.query(func.max(LotItemModel.public_sale_price))
+            .filter(LotItemModel.product_id == product_id)
+            .scalar()
+        )
+        return float(price or 0)
+
+    def _original_sale_product_maps(self, sale_id: int) -> tuple[dict, dict]:
+        rows = self.db.query(SaleProductModel).filter(SaleProductModel.sale_id == sale_id).all()
+        quantities = {}
+        prices = {}
+        for row in rows:
+            product_id = int(row.product_id)
+            quantities[product_id] = quantities.get(product_id, 0) + int(row.quantity or 0)
+            prices[product_id] = float(row.price or 0)
+        return quantities, prices
+
+    def _resolve_exchange_lines(self, sale: SaleModel, products) -> tuple[list[dict], dict]:
+        if not products:
+            raise HTTPException(status_code=400, detail="Debe dejar al menos un producto en el nuevo pedido")
+
+        original_quantities, original_prices = self._original_sale_product_maps(sale.id)
+        merged = {}
+        for item in products:
+            product_id = int(getattr(item, "product_id", 0) or 0)
+            quantity = int(getattr(item, "quantity", 0) or 0)
+            if product_id <= 0 or quantity <= 0:
+                continue
+            merged[product_id] = merged.get(product_id, 0) + quantity
+
+        if not merged:
+            raise HTTPException(status_code=400, detail="Debe dejar al menos un producto en el nuevo pedido")
+
+        lines = []
+        for product_id, quantity in merged.items():
+            product = self.db.query(ProductModel).filter(ProductModel.id == product_id).first()
+            if not product:
+                raise HTTPException(status_code=409, detail=f"No se encontró el producto {product_id}")
+            price = original_prices.get(product_id)
+            if price is None:
+                price = self._latest_public_sale_price(product_id)
+            if price <= 0:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"El producto {product.product} no tiene precio de venta",
+                )
+            lines.append({
+                "product_id": product_id,
+                "product": product.product or "Producto",
+                "quantity": quantity,
+                "price": int(round(price)),
+            })
+        return lines, original_quantities
+
+    def _assert_exchange_stock(self, lines: list[dict], original_quantities: dict) -> None:
+        from app.backend.classes.inventory_stock import stock_sum_for_product
+        from app.backend.classes.sale_class import SaleClass
+
+        sale_class = SaleClass(self.db)
+        failed = []
+        for line in lines:
+            product_id = line["product_id"]
+            needed = sale_class._order_qty_to_base_units(product_id, line["quantity"])
+            returning = sale_class._order_qty_to_base_units(
+                product_id, original_quantities.get(product_id, 0)
+            )
+            available = int(stock_sum_for_product(self.db, product_id) or 0) + int(returning or 0)
+            if needed > available:
+                failed.append(line["product"])
+        if failed:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Stock insuficiente para: {', '.join(failed)}",
+            )
+
+    def _exchange_totals(self, sale: SaleModel, lines: list[dict]) -> tuple[float, float, float, float]:
+        subtotal = float(sum(int(line["price"]) * int(line["quantity"]) for line in lines))
+        shipping_cost = float(sale.shipping_cost or 0) if sale.shipping_method_id == 2 else 0.0
+        tax_base = subtotal + shipping_cost
+        tax = tax_base * 0.19
+        total = tax_base + tax
+        return subtotal, tax, total, shipping_cost
+
+    def _create_exchange_sale(self, original: SaleModel, lines: list[dict]) -> SaleModel:
+        subtotal, tax, total, shipping_cost = self._exchange_totals(original, lines)
+        new_sale = SaleModel(
+            customer_id=original.customer_id,
+            shipping_method_id=original.shipping_method_id,
+            dte_type_id=self._normalize_sale_dte_type_id(original.dte_type_id),
+            dte_status_id=1,
+            status_id=1,
+            folio=0,
+            subtotal=subtotal,
+            tax=tax,
+            shipping_cost=shipping_cost,
+            total=total,
+            payment_support=original.payment_support,
+            delivery_address=original.delivery_address,
+            coupon_code=None,
+            added_date=datetime.now(),
+            updated_date=datetime.now(),
+        )
+        self.db.add(new_sale)
+        self.db.flush()
+        for line in lines:
+            self.db.add(
+                SaleProductModel(
+                    sale_id=new_sale.id,
+                    product_id=line["product_id"],
+                    inventory_movement_id=None,
+                    inventory_id=None,
+                    lot_item_id=None,
+                    quantity=line["quantity"],
+                    price=line["price"],
+                )
+            )
+        self.db.commit()
+        self.db.refresh(new_sale)
+        return new_sale
+
+    def _issue_exchange_dte(self, sale: SaleModel) -> int:
+        import time
+
+        time.sleep(1.2)
+        folio = self.generate_dte(sale.id)
+        if not folio:
+            return 0
+        sale.folio = folio
+        sale.sii_status = "PENDING"
+        sale.updated_date = datetime.now()
+        self.db.commit()
+
+        customer = self.db.query(CustomerModel).filter(CustomerModel.id == sale.customer_id).first()
+        if customer and customer.phone:
+            try:
+                from app.backend.classes.whatsapp_class import WhatsappClass
+
+                dte_type = "Boleta Electrónica" if sale.dte_type_id in (1, 39) else "Factura Electrónica"
+                WhatsappClass(self.db).send_dte(
+                    customer_phone=customer.phone,
+                    dte_type=dte_type,
+                    folio=sale.folio,
+                    date=sale.added_date.strftime("%d-%m-%Y"),
+                    amount=int(sale.total or 0),
+                    dynamic_value=sale.folio,
+                    sale_id=sale.id,
+                )
+            except Exception as whatsapp_error:
+                print(f"[EXCHANGE] WhatsApp DTE no enviado: {whatsapp_error}")
+        return int(folio)
+
+    def generate_exchange(self, sale_id: int, products, session_user=None) -> dict:
+        sale = self.db.query(SaleModel).filter(SaleModel.id == sale_id).first()
+        if not sale:
+            raise HTTPException(status_code=404, detail="Pedido no encontrado")
+        if session_user is not None:
+            self._assert_credit_note_permission(session_user)
+            self._assert_sale_access(sale, session_user)
+
+        block_reason = self._credit_note_block_reason(sale, refresh_status=True)
+        if block_reason:
+            raise HTTPException(status_code=409, detail=block_reason)
+
+        lines, original_quantities = self._resolve_exchange_lines(sale, products)
+        self._assert_exchange_stock(lines, original_quantities)
+
+        credit_note = self.generate_credit_note(sale_id, session_user)
+        sale = self.db.query(SaleModel).filter(SaleModel.id == sale_id).first()
+        document_label = self._document_label(sale.dte_type_id)
+
+        try:
+            new_sale = self._create_exchange_sale(sale, lines)
+        except Exception as create_error:
+            raise HTTPException(
+                status_code=500,
+                detail=(
+                    f"Nota de crédito N° {credit_note['credit_note_folio']} generada, "
+                    f"pero no se pudo crear el nuevo pedido: {create_error}"
+                ),
+            )
+
+        from app.backend.classes.sale_class import SaleClass
+
+        change_result = SaleClass(self.db).change_status(new_sale.id, 2)
+        if isinstance(change_result, dict) and change_result.get("status") == "error":
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Nota de crédito N° {credit_note['credit_note_folio']} generada y pedido "
+                    f"N° {new_sale.id} creado, pero no se pudo descontar inventario: "
+                    f"{change_result.get('message')}"
+                ),
+            )
+
+        new_sale = self.db.query(SaleModel).filter(SaleModel.id == new_sale.id).first()
+        new_sale.dte_status_id = 1
+        new_sale.dte_type_id = self._normalize_sale_dte_type_id(sale.dte_type_id)
+        new_sale.updated_date = datetime.now()
+        self.db.commit()
+
+        new_folio = self._issue_exchange_dte(new_sale)
+        message = (
+            f"Nota de crédito N° {credit_note['credit_note_folio']} generada. "
+            f"Pedido N° {new_sale.id} creado."
+        )
+        if new_folio:
+            message += f" Nueva {document_label} N° {new_folio} emitida."
+        else:
+            message += f" La nueva {document_label} quedó pendiente de emisión."
+
+        return {
+            "sale_id": sale.id,
+            "credit_note_folio": credit_note["credit_note_folio"],
+            "new_sale_id": new_sale.id,
+            "new_folio": new_folio,
+            "status_id": 3,
             "message": message,
         }
