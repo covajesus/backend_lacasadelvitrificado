@@ -858,6 +858,7 @@ class DteClass:
             "tax": tax,
             "shipping_cost": sale.shipping_cost or 0,
             "shipping_method_id": sale.shipping_method_id,
+            "default_shipping_cost": SaleClass(self.db).get_shipping_cost(),
             "total": total,
             "products": products,
             "can_generate": block_reason == "",
@@ -1106,19 +1107,36 @@ class DteClass:
                 detail="No hay productos en stock",
             )
 
-    def _exchange_totals(self, sale: SaleModel, lines: list[dict]) -> tuple[float, float, float, float]:
-        subtotal = float(sum(int(line["price"]) * int(line["quantity"]) for line in lines))
+    def _resolve_exchange_shipping(self, sale: SaleModel, shipping_method_id=None) -> tuple[int, float]:
+        from app.backend.classes.sale_class import SaleClass
+
+        method_id = int(shipping_method_id or sale.shipping_method_id or 1)
+        if method_id not in (1, 2):
+            method_id = 1
+        if method_id != 2:
+            return 1, 0.0
         shipping_cost = float(sale.shipping_cost or 0) if sale.shipping_method_id == 2 else 0.0
+        if shipping_cost <= 0:
+            shipping_cost = float(SaleClass(self.db).get_shipping_cost() or 0)
+        return 2, shipping_cost
+
+    def _exchange_totals(
+        self, sale: SaleModel, lines: list[dict], shipping_method_id=None
+    ) -> tuple[float, float, float, float, int]:
+        subtotal = float(sum(int(line["price"]) * int(line["quantity"]) for line in lines))
+        method_id, shipping_cost = self._resolve_exchange_shipping(sale, shipping_method_id)
         tax_base = subtotal + shipping_cost
         tax = tax_base * 0.19
         total = tax_base + tax
-        return subtotal, tax, total, shipping_cost
+        return subtotal, tax, total, shipping_cost, method_id
 
-    def _create_exchange_sale(self, original: SaleModel, lines: list[dict]) -> SaleModel:
-        subtotal, tax, total, shipping_cost = self._exchange_totals(original, lines)
+    def _create_exchange_sale(self, original: SaleModel, lines: list[dict], shipping_method_id=None) -> SaleModel:
+        subtotal, tax, total, shipping_cost, method_id = self._exchange_totals(
+            original, lines, shipping_method_id
+        )
         new_sale = SaleModel(
             customer_id=original.customer_id,
-            shipping_method_id=original.shipping_method_id,
+            shipping_method_id=method_id,
             dte_type_id=self._original_document_type_id(original.dte_type_id),
             dte_status_id=1,
             status_id=1,
@@ -1182,7 +1200,7 @@ class DteClass:
                 print(f"[EXCHANGE] WhatsApp DTE no enviado: {whatsapp_error}")
         return int(folio)
 
-    def generate_exchange(self, sale_id: int, products, session_user=None) -> dict:
+    def generate_exchange(self, sale_id: int, products, session_user=None, shipping_method_id=None) -> dict:
         sale = self.db.query(SaleModel).filter(SaleModel.id == sale_id).first()
         if not sale:
             raise HTTPException(status_code=404, detail="Pedido no encontrado")
@@ -1203,7 +1221,7 @@ class DteClass:
         sale = self.db.query(SaleModel).filter(SaleModel.id == sale_id).first()
 
         try:
-            new_sale = self._create_exchange_sale(sale, lines)
+            new_sale = self._create_exchange_sale(sale, lines, shipping_method_id)
         except Exception as create_error:
             raise HTTPException(
                 status_code=500,

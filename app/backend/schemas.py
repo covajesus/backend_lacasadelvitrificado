@@ -851,3 +851,4 @@ class CreditNoteConfirmRequest(BaseModel):
     confirm: bool = True
     action: Optional[str] = "return"
     products: Optional[List[CreditNoteExchangeProduct]] = None
+    shipping_method_id: Optional[int] = None
