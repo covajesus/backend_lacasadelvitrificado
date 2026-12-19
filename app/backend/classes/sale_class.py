@@ -1795,7 +1795,8 @@ class SaleClass:
         if not pdf_bytes or pdf_bytes[:4] != b"%PDF":
             raise HTTPException(status_code=500, detail="No se pudo generar el PDF del presupuesto")
 
-        filename = f"presupuesto_{sale_id}.pdf"
+        document_number = template.budget_id_for_credit_sale(sale_id) or sale_id
+        filename = f"presupuesto_{document_number}.pdf"
         return Response(
             content=pdf_bytes,
             media_type="application/pdf",
@@ -1837,6 +1838,7 @@ class SaleClass:
             .first()
         )
         customer_name = (customer.social_reason if customer else None) or "Cliente"
+        document_number = template.budget_id_for_credit_sale(sale_id) or sale_id
         products = (
             self.db.query(ProductModel.product, SaleProductModel.quantity)
             .join(SaleProductModel, SaleProductModel.product_id == ProductModel.id)
@@ -1861,7 +1863,7 @@ class SaleClass:
                 wa_result = whatsapp.send_pdf_document(
                     phone=phone_value,
                     pdf_bytes=pdf_bytes,
-                    filename=f"presupuesto_credito_{sale_id}.pdf",
+                    filename=f"presupuesto_{document_number}.pdf",
                     caption=caption,
                     sale_id=sale_id,
                 )
@@ -1883,7 +1885,7 @@ class SaleClass:
                 body_html = f"""
                 <html><head><meta charset="utf-8"></head>
                 <body style="font-family: Arial, sans-serif; font-size: 14px;">
-                <p>Adjunto encontrarás el presupuesto del pedido a crédito #{sale_id}.</p>
+                <p>Adjunto encontrarás el presupuesto #{document_number}.</p>
                 <p>Saludos,<br/>Equipo VitrificadosChile</p>
                 </body></html>
                 """
@@ -1894,10 +1896,10 @@ class SaleClass:
                 )
                 email_result = email_client.send_email(
                     receiver_email=email_value,
-                    subject=f"Presupuesto pedido a crédito #{sale_id} — VitrificadosChile",
+                    subject=f"Presupuesto #{document_number} — VitrificadosChile",
                     message=body_html,
                     pdf_bytes=pdf_bytes,
-                    pdf_filename=f"presupuesto_credito_{sale_id}.pdf",
+                    pdf_filename=f"presupuesto_{document_number}.pdf",
                 )
                 if "correctamente" in (email_result or "").lower():
                     results["email"] = {"status": "success", "message": "Correo enviado"}

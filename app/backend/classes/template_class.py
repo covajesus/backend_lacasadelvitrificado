@@ -16,6 +16,7 @@ from app.backend.db.models import (
     SaleProductModel,
     CommuneModel,
     UnitMeasureModel,
+    WhatsAppMessageModel,
 )
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -889,6 +890,7 @@ class TemplateClass:
         tax,
         total,
         notes: str = "",
+        sale_conditions: str = "No Aplica",
     ) -> str:
         issued = issued_at.date() if hasattr(issued_at, "date") else datetime.now().date()
         due = issued + timedelta(days=QUOTE_VALIDITY_DAYS)
@@ -1019,7 +1021,7 @@ class TemplateClass:
                                         <tr><td class="lbl">Fecha emisión</td><td class="val">: {issued_str}</td></tr>
                                         <tr><td class="lbl">Ciudad</td><td class="val">: {QUOTE_COMPANY_ADDRESS}</td></tr>
                                         <tr><td class="lbl">Forma de Pago</td><td class="val">: Transferencia</td></tr>
-                                        <tr><td class="lbl">Condiciones Vta.</td><td class="val">: No Aplica</td></tr>
+                                        <tr><td class="lbl">Condiciones Vta.</td><td class="val">: {html.escape(sale_conditions or "No Aplica")}</td></tr>
                                     </table>
                                 </td>
                             </tr>
@@ -1076,6 +1078,7 @@ class TemplateClass:
         document_label: str = "",
         contact_email: str = None,
         delivery_address: str = None,
+        sale_conditions: str = None,
     ) -> str:
         """HTML del presupuesto con el formato oficial de Vitrificados Chile."""
         budget = self.db.query(BudgetModel).filter(BudgetModel.id == budget_id).first()
@@ -1146,10 +1149,81 @@ class TemplateClass:
             subtotal=neto,
             tax=budget.tax or 0,
             total=budget.total or 0,
+            sale_conditions=(
+                sale_conditions
+                or ("A crédito" if int(getattr(budget, "is_credit", 0) or 0) == 1 else "No Aplica")
+            ),
         )
+
+    def budget_id_for_credit_sale(self, sale_id: int):
+        """Devuelve el ID del presupuesto que originó el pedido a crédito, si existe."""
+        sale = self.db.query(SaleModel).filter(SaleModel.id == sale_id).first()
+        if not sale:
+            return None
+
+        linked = (
+            self.db.query(WhatsAppMessageModel.budget_id)
+            .filter(WhatsAppMessageModel.sale_id == sale_id)
+            .filter(WhatsAppMessageModel.budget_id.isnot(None))
+            .order_by(WhatsAppMessageModel.id.desc())
+            .first()
+        )
+        if linked and linked.budget_id:
+            return int(linked.budget_id)
+
+        sale_products = (
+            self.db.query(SaleProductModel.product_id, SaleProductModel.quantity)
+            .filter(SaleProductModel.sale_id == sale_id)
+            .all()
+        )
+        sale_signature = sorted(
+            (int(product_id or 0), int(quantity or 0))
+            for product_id, quantity in sale_products
+        )
+        if not sale_signature:
+            return None
+
+        candidates = (
+            self.db.query(BudgetModel)
+            .filter(BudgetModel.customer_id == sale.customer_id)
+            .filter(BudgetModel.status_id == 1)
+            .filter(BudgetModel.total == int(sale.total or 0))
+            .order_by(BudgetModel.updated_date.desc())
+            .all()
+        )
+        sale_date = sale.added_date
+        best_id = None
+        best_delta = None
+        for budget in candidates:
+            budget_products = (
+                self.db.query(BudgetProductModel.product_id, BudgetProductModel.quantity)
+                .filter(BudgetProductModel.budget_id == budget.id)
+                .all()
+            )
+            budget_signature = sorted(
+                (int(product_id or 0), int(quantity or 0))
+                for product_id, quantity in budget_products
+            )
+            if budget_signature != sale_signature:
+                continue
+            budget_date = budget.updated_date or budget.added_date
+            if sale_date and budget_date:
+                delta = abs((sale_date - budget_date).total_seconds())
+            else:
+                delta = 0
+            if best_delta is None or delta < best_delta:
+                best_delta = delta
+                best_id = int(budget.id)
+        return best_id
 
     def generate_credit_sale_pdf_html(self, sale_id: int) -> str:
         """PDF de pedido a crédito con el formato oficial del presupuesto."""
+        budget_id = self.budget_id_for_credit_sale(sale_id)
+        if budget_id:
+            budget_html = self.generate_budget_pdf_html(budget_id, sale_conditions="A crédito")
+            if (budget_html or "").strip():
+                return budget_html
+
         sale = self.db.query(SaleModel).filter(SaleModel.id == sale_id).first()
         if not sale:
             return ""
@@ -1207,6 +1281,7 @@ class TemplateClass:
             subtotal=neto,
             tax=sale.tax or 0,
             total=sale.total or 0,
+            sale_conditions="A crédito",
         )
 
     def html_to_pdf_bytes(self, html: str, quote_layout: bool = False) -> bytes:

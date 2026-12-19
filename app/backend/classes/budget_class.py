@@ -13,6 +13,7 @@ from app.backend.db.models import (
     InventoryMovementModel,
     CustomerProductDiscountModel,
     SettingModel,
+    WhatsAppMessageModel,
 )
 from app.backend.classes.whatsapp_class import WhatsappClass
 from app.backend.services.promotions.promotion_pricing_service import PromotionPricingService
@@ -707,6 +708,10 @@ class BudgetClass:
             # Cambiar status del presupuesto
             budget.status_id = 1
             budget.updated_date = datetime.now()
+
+            self.db.query(WhatsAppMessageModel).filter(
+                WhatsAppMessageModel.budget_id == budget_id
+            ).update({WhatsAppMessageModel.sale_id: new_sale.id}, synchronize_session=False)
 
             self.db.commit()
             self.db.refresh(new_sale)

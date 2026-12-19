@@ -2783,15 +2783,19 @@ class WhatsappClass:
             for item in products
         )
         phone = self._clean_phone_number(customer.phone)
+        from app.backend.classes.template_class import TemplateClass
+
+        document_number = TemplateClass(self.db).budget_id_for_credit_sale(sale_id) or sale_id
         return self._send_review_quote_template(
             phone=phone,
-            document_number=sale_id,
+            document_number=document_number,
             total=int(sale.total or 0),
             products_text=products_text,
             pdf_bytes=self._build_credit_sale_pdf_bytes(sale_id),
-            pdf_filename=f"presupuesto_{sale_id}.pdf",
+            pdf_filename=f"presupuesto_{document_number}.pdf",
             accept_payload=f"accept_credit_{sale_id}",
             reject_payload=f"reject_credit_{sale_id}",
+            budget_id=document_number if document_number != sale_id else None,
             sale_id=sale_id,
         )
 
