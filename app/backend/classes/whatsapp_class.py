@@ -2564,6 +2564,39 @@ class WhatsappClass:
     # ===============================
     # ENVÍO DEL MENSAJE
     # ===============================
+    def _build_budget_pdf_bytes(self, budget_id: int) -> bytes | None:
+        from app.backend.classes.template_class import TemplateClass
+
+        template = TemplateClass(self.db)
+        html_pdf = template.generate_budget_pdf_html(budget_id)
+        if not (html_pdf or "").strip():
+            print(f"[WHATSAPP] No se pudo armar el HTML del presupuesto {budget_id}")
+            return None
+        try:
+            return template.html_to_pdf_bytes(html_pdf, quote_layout=True)
+        except Exception as pdf_error:
+            print(f"[WHATSAPP] Error al generar PDF del presupuesto {budget_id}: {pdf_error}")
+            return None
+
+    def _upload_whatsapp_pdf(self, pdf_bytes: bytes, filename: str) -> str | None:
+        token = os.getenv("META_TOKEN")
+        phone_id = "790586727468909"
+        if not token or not pdf_bytes:
+            return None
+        upload = requests.post(
+            f"https://graph.facebook.com/v22.0/{phone_id}/media",
+            headers={"Authorization": f"Bearer {token}"},
+            data={"messaging_product": "whatsapp", "type": "application/pdf"},
+            files={"file": (filename, pdf_bytes, "application/pdf")},
+            timeout=60,
+        )
+        upload_data = upload.json() if upload.content else {}
+        media_id = upload_data.get("id")
+        if upload.status_code != 200 or not media_id:
+            print(f"[WHATSAPP_PDF] upload failed: {upload.status_code} {upload_data}")
+            return None
+        return media_id
+
     def review_budget(self, budget_id: int, total: int, customer_phone: str = None, customer_name: str = None):
 
         url = "https://graph.facebook.com/v22.0/790586727468909/messages"
@@ -2608,6 +2641,13 @@ class WhatsappClass:
         # Limpiar y formatear el número de teléfono
         phone = self._clean_phone_number(phone)
 
+        pdf_filename = f"presupuesto_{budget_id}.pdf"
+        pdf_bytes = self._build_budget_pdf_bytes(budget_id)
+        media_id = self._upload_whatsapp_pdf(pdf_bytes, pdf_filename) if pdf_bytes else None
+        if not media_id:
+            print(f"[WHATSAPP] No se envió revision_presupuesto {budget_id}: falta el PDF")
+            return None
+
         payload = {
             "messaging_product": "whatsapp",
             "to": phone,
@@ -2616,6 +2656,18 @@ class WhatsappClass:
                 "name": "revision_presupuesto",
                 "language": {"code": "es"},
                 "components": [
+                    {
+                        "type": "header",
+                        "parameters": [
+                            {
+                                "type": "document",
+                                "document": {
+                                    "id": media_id,
+                                    "filename": pdf_filename,
+                                },
+                            }
+                        ],
+                    },
                     {
                         "type": "body",
                         "parameters": [
@@ -3395,21 +3447,11 @@ class WhatsappClass:
             return {"status": "error", "message": "No se pudo generar el PDF"}
 
         try:
-            upload = requests.post(
-                f"https://graph.facebook.com/v22.0/{phone_id}/media",
-                headers={"Authorization": f"Bearer {token}"},
-                data={"messaging_product": "whatsapp", "type": "application/pdf"},
-                files={"file": (filename, pdf_bytes, "application/pdf")},
-                timeout=60,
-            )
-            upload_data = upload.json() if upload.content else {}
-            media_id = upload_data.get("id")
-            if upload.status_code != 200 or not media_id:
-                print(f"[WHATSAPP_PDF] upload failed: {upload.status_code} {upload_data}")
+            media_id = self._upload_whatsapp_pdf(pdf_bytes, filename)
+            if not media_id:
                 return {
                     "status": "error",
                     "message": "No se pudo subir el PDF a WhatsApp",
-                    "response": upload_data,
                 }
 
             payload = {
