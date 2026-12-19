@@ -1,16 +1,28 @@
 from app.backend.db.models import SaleModel, CustomerModel, SettingModel, RegionModel, CommuneModel, SaleProductModel, ProductModel, InventoryModel, UnitMeasureModel, SupplierModel, CategoryModel, LotItemModel, LotModel, InventoryMovementModel, LogsModel
 from datetime import datetime, timedelta
 from app.backend.classes.setting_class import SettingClass
+from app.backend.services.integrations.simplefactura_client import SimpleFacturaClient
 from sqlalchemy import func
 import requests
 import json
 import os
+import re
 from fastapi import HTTPException
 from fastapi.responses import Response
 
 class DteClass:
+    SII_EPR_MARKERS = (
+        "envio procesado",
+        "envío procesado",
+        "aceptado",
+    )
+    SII_REJECTED_MARKERS = (
+        "rechaz",
+    )
+
     def __init__(self, db):
         self.db = db
+        self._simplefactura = SimpleFacturaClient()
 
 
     def generate_dte(self, id):
@@ -30,11 +42,12 @@ class DteClass:
         region = self.db.query(RegionModel).filter(RegionModel.id == customer.region_id).first()
         
         # Validar que commune y region existan (necesarios para facturas)
-        if not commune and sale.dte_type_id != 1:
+        is_boleta_doc = sale.dte_type_id in (1, 39)
+        if not commune and not is_boleta_doc:
             print(f"[ERROR DTE] Comuna no encontrada para el cliente {customer.id}")
             return 0
         
-        if not region and sale.dte_type_id != 1:
+        if not region and not is_boleta_doc:
             print(f"[ERROR DTE] Región no encontrada para el cliente {customer.id}")
             return 0
 
@@ -90,8 +103,10 @@ class DteClass:
 
         print(f"[DEBUG DTE] Generando DTE para venta {id}")
         print(f"[DEBUG DTE] dte_type_id en venta: {sale.dte_type_id}")
-        if sale.dte_type_id == 1:
-            print(f"[DEBUG DTE] Generando BOLETA (dte_type_id = 1)")
+        # Interno: 1=Boleta, 2=Factura | legacy SII: 39=Boleta, 33=Factura
+        is_boleta = sale.dte_type_id in (1, 39)
+        if is_boleta:
+            print(f"[DEBUG DTE] Generando BOLETA (dte_type_id = {sale.dte_type_id})")
             # Armar el payload
             payload = {
                 "Documento": {
@@ -281,75 +296,321 @@ class DteClass:
                     pass
                 return 0
 
-    def download(self, folio):
-        """
-        Descarga el PDF del DTE por folio
-        """
-        try:
-            # Verificar que la venta existe y tiene el folio
-            sale = self.db.query(SaleModel).filter(SaleModel.folio == folio).first()
-            if not sale:
-                raise HTTPException(status_code=404, detail="DTE no encontrado")
-            
-            # Obtener token de SimpleFactura
-            validate_token = SettingClass(self.db).validate_token()
-            setting_data = SettingClass(self.db).get(1)
-            
-            if validate_token == 0:
-                SettingClass(self.db).get_simplefactura_token()
-                token = setting_data["setting_data"]["simplefactura_token"]
-            else:
-                token = setting_data["setting_data"]["simplefactura_token"]
-            
-            # Determinar el código de tipo DTE
-            if sale.dte_type_id == 1:  # Boleta
-                dte_type_id = 39
-            else:  # Factura
-                dte_type_id = 33
-            
-            # Payload para la API de SimpleFactura
-            payload = {
-                "credenciales": {
-                    "rutEmisor": "77176777-K",
-                    "nombreSucursal": "Casa Matriz"
-                },
-                "dteReferenciadoExterno": {
-                    "folio": folio,
-                    "codigoTipoDte": dte_type_id,
-                    "ambiente": 1
-                }
-            }
-            
-            headers = {
-                'Authorization': f'Bearer {token}',
-                "Content-Type": "application/json"
-            }
-            
-            # Llamar a la API de SimpleFactura para obtener el PDF
-            response = requests.post(
-                "https://api.simplefactura.cl/getPdf",
-                json=payload,
-                headers=headers
+    def _normalize_rut(self, value) -> str:
+        return re.sub(r"[^0-9kK]", "", str(value or "")).upper()
+
+    def _sii_dte_type_code(self, dte_type_id) -> int:
+        if dte_type_id in (1, 39):
+            return 39
+        return 33
+
+    def _document_label(self, dte_type_id) -> str:
+        return "boleta" if self._sii_dte_type_code(dte_type_id) == 39 else "factura"
+
+    def _get_simplefactura_token(self) -> str:
+        setting_class = SettingClass(self.db)
+        if setting_class.validate_token() == 0:
+            setting_class.get_simplefactura_token()
+        setting_data = setting_class.get(1)
+        token = (setting_data or {}).get("setting_data", {}).get("simplefactura_token")
+        if not token:
+            raise HTTPException(status_code=502, detail="No hay token de SimpleFactura disponible")
+        return token
+
+    def _flatten_trace_text(self, value) -> str:
+        if value is None:
+            return ""
+        if isinstance(value, str):
+            return value
+        if isinstance(value, dict):
+            parts = []
+            for key in ("descripcion", "description", "estado", "status", "glosa", "message", "detalle"):
+                if value.get(key):
+                    parts.append(str(value.get(key)))
+            if not parts:
+                parts = [str(item) for item in value.values() if item not in (None, "")]
+            return " ".join(parts)
+        if isinstance(value, list):
+            return " ".join(self._flatten_trace_text(item) for item in value)
+        return str(value)
+
+    def _status_text_is_rejected(self, text: str) -> bool:
+        lowered = (text or "").lower()
+        if any(marker in lowered for marker in self.SII_REJECTED_MARKERS):
+            return True
+        return bool(re.search(r"\b(rch|rfr|rsc|rct)\b", lowered))
+
+    def _status_text_is_epr(self, text: str) -> bool:
+        lowered = (text or "").lower()
+        if re.search(r"\bepr\b", lowered):
+            return True
+        return any(marker in lowered for marker in self.SII_EPR_MARKERS)
+
+    def classify_sii_status(self, traces_body) -> str:
+        payload = traces_body
+        if isinstance(traces_body, dict):
+            payload = traces_body.get("data", traces_body)
+
+        full_text = self._flatten_trace_text(payload)
+        if isinstance(traces_body, dict):
+            full_text = f"{full_text} {self._flatten_trace_text(traces_body)}"
+
+        items = payload if isinstance(payload, list) else [payload]
+        latest_text = ""
+        for item in reversed(items):
+            latest_text = self._flatten_trace_text(item)
+            if latest_text:
+                break
+
+        if self._status_text_is_epr(full_text):
+            return "EPR"
+        if self._status_text_is_rejected(latest_text) or self._status_text_is_rejected(full_text):
+            return "REJECTED"
+        return "PENDING"
+
+    def _classify_issued_document(self, document: dict) -> str:
+        text = f"{document.get('estadoSII') or ''} {document.get('estado') or ''}"
+        if self._status_text_is_epr(text):
+            return "EPR"
+        if self._status_text_is_rejected(text):
+            return "REJECTED"
+        return "PENDING"
+
+    def _lookup_issued_document_status(self, sale: SaleModel, token: str) -> str:
+        added = sale.added_date or datetime.now()
+        listed = self._simplefactura.fetch_issued_documents(
+            token,
+            folio=int(sale.folio),
+            dte_type_code=self._sii_dte_type_code(sale.dte_type_id),
+            date_from=(added - timedelta(days=2)).strftime("%Y-%m-%d"),
+            date_to=datetime.now().strftime("%Y-%m-%d"),
+        )
+        if listed["status_code"] != 200:
+            return ""
+        body = listed["body"]
+        data = body.get("data") if isinstance(body, dict) else body
+        if not isinstance(data, list):
+            return ""
+
+        expected_type = self._sii_dte_type_code(sale.dte_type_id)
+        expected_folio = int(sale.folio)
+        for document in data:
+            if not isinstance(document, dict):
+                continue
+            try:
+                document_folio = int(document.get("folio") or 0)
+            except (TypeError, ValueError):
+                continue
+            if document_folio != expected_folio:
+                continue
+            document_type = str(
+                document.get("tipoDte")
+                or document.get("tipoDTE")
+                or document.get("codigoTipoDte")
+                or ""
             )
-            
-            if response.status_code == 200:
-                # Retornar el PDF como respuesta forzando descarga
-                return Response(
-                    content=response.content,
-                    media_type="application/pdf",
-                    headers={
-                        "Content-Disposition": f"attachment; filename=dte_{folio}.pdf",
-                        "Content-Type": "application/pdf",
-                        "Cache-Control": "no-cache, no-store, must-revalidate",
-                        "Pragma": "no-cache",
-                        "Expires": "0"
-                    }
-                )
-            else:
-                raise HTTPException(
-                    status_code=response.status_code, 
-                    detail=f"Error generando PDF: {response.text}"
-                )
-                
-        except Exception as e:
-            raise HTTPException(status_code=500, detail=f"Error al procesar: {str(e)}")
+            type_digits = re.sub(r"\D", "", document_type)
+            if type_digits and int(type_digits) != expected_type:
+                continue
+            return self._classify_issued_document(document)
+        return ""
+
+    def _traces_are_epr(self, traces_body) -> bool:
+        return self.classify_sii_status(traces_body) == "EPR"
+
+    def _assert_sale_access(self, sale: SaleModel, session_user) -> None:
+        rol_id = getattr(session_user, "rol_id", None)
+        if rol_id in (1, 2, 6):
+            return
+        customer = self.db.query(CustomerModel).filter(CustomerModel.id == sale.customer_id).first()
+        user_rut = self._normalize_rut(getattr(session_user, "rut", None))
+        customer_rut = self._normalize_rut(getattr(customer, "identification_number", None) if customer else None)
+        if not user_rut or user_rut != customer_rut:
+            raise HTTPException(status_code=403, detail="No tiene permiso para descargar este documento")
+
+    def refresh_sale_sii_status(self, sale: SaleModel, token: str | None = None) -> str:
+        if not sale.folio:
+            sale.sii_status = None
+            return ""
+        access_token = token or self._get_simplefactura_token()
+        status = self._lookup_issued_document_status(sale, access_token)
+        if status != "EPR":
+            traces = self._simplefactura.fetch_issued_traces(
+                access_token,
+                int(sale.folio),
+                self._sii_dte_type_code(sale.dte_type_id),
+            )
+            if traces["status_code"] == 200:
+                traces_status = self.classify_sii_status(traces["body"])
+                if traces_status == "EPR" or not status:
+                    status = traces_status
+            elif not status:
+                raise RuntimeError("No se pudo consultar el estado SII del documento")
+        if not status:
+            status = "PENDING"
+        sale.sii_status = status
+        sale.updated_date = datetime.now()
+        self.db.commit()
+        return status
+
+    def get_sale_sii_status(self, sale_id: int, session_user=None) -> dict:
+        sale = self.db.query(SaleModel).filter(SaleModel.id == sale_id).first()
+        if not sale:
+            raise HTTPException(status_code=404, detail="Pedido no encontrado")
+        if session_user is not None:
+            self._assert_sale_access(sale, session_user)
+
+        current = (sale.sii_status or "").upper()
+        if sale.folio and current not in ("EPR", "REJECTED"):
+            try:
+                current = self.refresh_sale_sii_status(sale)
+            except Exception as exc:
+                print(f"[SII_STATUS] Error venta {sale.id}: {exc}")
+                current = current or "PENDING"
+
+        return {
+            "sale_id": sale.id,
+            "folio": sale.folio or 0,
+            "dte_type_id": sale.dte_type_id,
+            "sii_status": current or None,
+        }
+
+    def refresh_sales_sii_statuses(self, sale_ids: list[int], session_user=None) -> list[dict]:
+        import time
+
+        results = []
+        unique_ids = []
+        for sale_id in sale_ids:
+            if sale_id not in unique_ids:
+                unique_ids.append(sale_id)
+
+        for idx, sale_id in enumerate(unique_ids[:10]):
+            if idx > 0:
+                time.sleep(0.6)
+            try:
+                results.append(self.get_sale_sii_status(sale_id, session_user))
+            except HTTPException as exc:
+                if exc.status_code in (403, 404):
+                    results.append({"sale_id": sale_id, "folio": 0, "sii_status": None, "error": exc.detail})
+                    continue
+                raise
+        return results
+
+    def sync_pending_sii_statuses(self, limit: int = 20) -> dict:
+        import time
+        from sqlalchemy import or_
+
+        sales = (
+            self.db.query(SaleModel)
+            .filter(SaleModel.folio.isnot(None), SaleModel.folio != 0)
+            .filter(or_(SaleModel.sii_status.is_(None), SaleModel.sii_status == "", SaleModel.sii_status == "PENDING"))
+            .order_by(SaleModel.id.desc())
+            .limit(limit)
+            .all()
+        )
+        token = self._get_simplefactura_token() if sales else None
+        updated = 0
+        epr = 0
+        rejected = 0
+        pending = 0
+        errors = 0
+        details = []
+
+        for idx, sale in enumerate(sales):
+            try:
+                if idx > 0:
+                    time.sleep(1.2)
+                status = self.refresh_sale_sii_status(sale, token)
+                updated += 1
+                if status == "EPR":
+                    epr += 1
+                elif status == "REJECTED":
+                    rejected += 1
+                else:
+                    pending += 1
+                details.append({"sale_id": sale.id, "folio": sale.folio, "sii_status": status})
+            except Exception as exc:
+                errors += 1
+                details.append({"sale_id": sale.id, "folio": sale.folio, "error": str(exc)})
+                print(f"[SII_STATUS] Error venta {sale.id}: {exc}")
+
+        return {
+            "status": "success",
+            "processed": len(sales),
+            "updated": updated,
+            "epr": epr,
+            "rejected": rejected,
+            "pending": pending,
+            "errors": errors,
+            "details": details,
+        }
+
+    def _assert_sii_epr(self, sale: SaleModel, token: str) -> None:
+        if (sale.sii_status or "").upper() == "EPR":
+            return
+        try:
+            status = self.refresh_sale_sii_status(sale, token)
+        except Exception:
+            raise HTTPException(
+                status_code=409,
+                detail="No se pudo consultar el estado SII del documento. Intente nuevamente.",
+            )
+        if status != "EPR":
+            raise HTTPException(
+                status_code=409,
+                detail="El documento aún no está en estado EPR en el SII. Espere a que el envío sea procesado para descargarlo.",
+            )
+
+    def _pdf_response(self, sale: SaleModel, token: str) -> Response:
+        folio = int(sale.folio)
+        dte_type_code = self._sii_dte_type_code(sale.dte_type_id)
+        self._assert_sii_epr(sale, token)
+
+        response = self._simplefactura.fetch_pdf(token, folio, dte_type_code)
+        if response.status_code != 200 or not response.content:
+            raise HTTPException(
+                status_code=502,
+                detail="SimpleFactura no pudo generar el PDF del documento.",
+            )
+        if response.content[:4] != b"%PDF":
+            raise HTTPException(
+                status_code=502,
+                detail="SimpleFactura no devolvió un PDF válido.",
+            )
+
+        label = self._document_label(sale.dte_type_id)
+        filename = f"{label}_{folio}.pdf"
+        return Response(
+            content=response.content,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": f"attachment; filename={filename}",
+                "Content-Type": "application/pdf",
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "Pragma": "no-cache",
+                "Expires": "0",
+            },
+        )
+
+    def download_by_sale(self, sale_id: int, session_user=None):
+        sale = self.db.query(SaleModel).filter(SaleModel.id == sale_id).first()
+        if not sale:
+            raise HTTPException(status_code=404, detail="Pedido no encontrado")
+        if session_user is not None:
+            self._assert_sale_access(sale, session_user)
+        if not sale.folio:
+            raise HTTPException(status_code=409, detail="Este pedido aún no tiene boleta o factura emitida")
+        token = self._get_simplefactura_token()
+        return self._pdf_response(sale, token)
+
+    def download(self, folio, session_user=None):
+        """
+        Descarga el PDF del DTE por folio, solo si el SII lo tiene en EPR.
+        """
+        sale = self.db.query(SaleModel).filter(SaleModel.folio == folio).first()
+        if not sale:
+            raise HTTPException(status_code=404, detail="DTE no encontrado")
+        if session_user is not None:
+            self._assert_sale_access(sale, session_user)
+        token = self._get_simplefactura_token()
+        return self._pdf_response(sale, token)

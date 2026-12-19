@@ -837,3 +837,6 @@ class StoreInternalUseRequest(BaseModel):
     description: str
     notes: Optional[str] = None
     items: List[InternalUseRequestItemInput]
+
+class DteSiiStatusRequest(BaseModel):
+    sale_ids: List[int]

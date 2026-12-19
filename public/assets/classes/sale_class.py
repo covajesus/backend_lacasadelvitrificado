@@ -368,6 +368,9 @@ class SaleClass:
                         SaleModel.status_id,
                         SaleModel.added_date,
                         SaleModel.delivery_address,
+                        SaleModel.folio,
+                        SaleModel.dte_type_id,
+                        SaleModel.sii_status,
                         CustomerModel.social_reason.label("customer_name"),
                         CustomerModel.identification_number.label("customer_rut"),
                     )
@@ -386,6 +389,9 @@ class SaleClass:
                         SaleModel.status_id,
                         SaleModel.added_date,
                         SaleModel.delivery_address,
+                        SaleModel.folio,
+                        SaleModel.dte_type_id,
+                        SaleModel.sii_status,
                         CustomerModel.social_reason.label("customer_name"),
                         CustomerModel.identification_number.label("customer_rut"),
                     )
@@ -459,6 +465,9 @@ class SaleClass:
                         "customer_name": sale.customer_name,
                         "customer_rut": sale.customer_rut,
                         "delivery_address": sale.delivery_address or "",
+                        "folio": sale.folio or 0,
+                        "dte_type_id": sale.dte_type_id,
+                        "sii_status": sale.sii_status,
                     })
 
                 return {
@@ -489,6 +498,9 @@ class SaleClass:
                         "customer_name": sale.customer_name,
                         "customer_rut": sale.customer_rut,
                         "delivery_address": sale.delivery_address or "",
+                        "folio": sale.folio or 0,
+                        "dte_type_id": sale.dte_type_id,
+                        "sii_status": sale.sii_status,
                     })
 
                 return serialized_data
@@ -843,6 +855,7 @@ class SaleClass:
         sale.status_id = 1
         if clear_folio:
             sale.folio = 0
+            sale.sii_status = None
         sale.updated_date = datetime.now()
         self.db.commit()
         return {"status": "success", "message": "Payment acceptance rolled back", "reverse": reverse_result}

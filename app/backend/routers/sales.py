@@ -190,6 +190,7 @@ def send_dte(db: Session = Depends(get_db)):
                 if dte_response and dte_response > 0:  # Si se generó el DTE y retornó un folio
                     # Actualizar el folio en la venta
                     sale.folio = dte_response
+                    sale.sii_status = "PENDING"
                     sale.updated_date = datetime.now()
                     db.commit()
                     db.refresh(sale)
