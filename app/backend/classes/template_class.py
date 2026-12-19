@@ -12,10 +12,46 @@ from app.backend.db.models import (
     BudgetModel,
     BudgetProductModel,
     CustomerModel,
+    SaleModel,
+    SaleProductModel,
+    CommuneModel,
+    UnitMeasureModel,
 )
-from datetime import datetime
+from datetime import datetime, timedelta
 import html
 import math
+
+QUOTE_COMPANY_NAME_1 = "VITRIFICADOS CHILE COMPAÑIA"
+QUOTE_COMPANY_NAME_2 = "LIMITADA"
+QUOTE_COMPANY_GIRO_1 = "VENTA AL POR MENOR DE ARTICULOS DE FERRETERIA Y"
+QUOTE_COMPANY_GIRO_2 = "MATERIALES DE CONSTRUCCION"
+QUOTE_COMPANY_RUT = "77.176.777-K"
+QUOTE_COMPANY_ADDRESS = "Santiago"
+QUOTE_COMPANY_COMMUNE = "Santiago"
+QUOTE_COMPANY_EMAIL = "info@vitrificadoschile.com"
+QUOTE_COMPANY_PHONE = "+56 944283565"
+QUOTE_COMPANY_BRAND = "Vitrificados Chile"
+QUOTE_VALIDITY_DAYS = 10
+QUOTE_LOGO_URL = "https://api.lacasadelvitrificado.com/public/assets/logo_circular.png"
+QUOTE_TERMS_ITEMS = (
+    "Este presupuesto incluye 3 capas vitrificado base al agua marca alemana Berger-Seidle de secado rapido.",
+    "No se realizan retiros de aserrin, excedentes de material ni escombros.",
+    "Forma de pago: 50% al comenzar los trabajos y 50% en la aplicación de la segunda capa de vitrificado.",
+    "EL RETAPE NO TIENE GARANTIA.",
+    "Reparacion exclusiva con palmetas nuevas.",
+    "La reparacion es solo una proyeccion se cobrara solo lo autorizado y ejecutado.",
+    "Esta cotizacion solo incluye la restauracion del filete existente, no incluye reposicion.",
+    "No se incluye mover vidrios, espejos, cuadros, copas ni objetos fragiles.",
+)
+QUOTE_PDF_OPTIONS = {
+    "page-size": "Letter",
+    "margin-top": "8mm",
+    "margin-bottom": "10mm",
+    "margin-left": "8mm",
+    "margin-right": "8mm",
+    "encoding": "UTF-8",
+    "enable-local-file-access": "",
+}
 
 class TemplateClass:
     def __init__(self, db):
@@ -809,6 +845,238 @@ class TemplateClass:
 
         return html
 
+    def _quote_amount(self, value) -> str:
+        try:
+            number = int(round(float(value or 0)))
+        except (TypeError, ValueError):
+            number = 0
+        return f"{number:,}".replace(",", ".")
+
+    def _quote_money(self, value) -> str:
+        return f"${self._quote_amount(value)}"
+
+    def _customer_commune_name(self, customer) -> str:
+        if not customer or not customer.commune_id:
+            return "-"
+        commune = self.db.query(CommuneModel).filter(CommuneModel.id == customer.commune_id).first()
+        return (commune.commune if commune and commune.commune else "-")
+
+    def _quote_product_description(self, product_name, unit_measure) -> str:
+        name = (product_name or "—").strip() or "—"
+        unit = (unit_measure or "").strip()
+        if unit:
+            return f"{name} ({unit})"
+        return name
+
+    def _render_official_quote_html(
+        self,
+        *,
+        number: str,
+        client_name: str,
+        document_id: str,
+        client_address: str,
+        client_commune: str,
+        client_giro: str,
+        issued_at,
+        lines: list,
+        subtotal,
+        tax,
+        total,
+        notes: str = "",
+    ) -> str:
+        issued = issued_at.date() if hasattr(issued_at, "date") else datetime.now().date()
+        due = issued + timedelta(days=QUOTE_VALIDITY_DAYS)
+        issued_str = issued.strftime("%d-%m-%Y")
+        due_str = due.strftime("%d-%m-%Y")
+
+        rows_html = ""
+        for line in lines:
+            rows_html += f"""
+            <tr>
+                <td class="qty">{html.escape(str(line.get("quantity") or ""))}</td>
+                <td class="desc">{html.escape(str(line.get("description") or "—"))}</td>
+                <td class="num">{self._quote_amount(line.get("unit_price") or 0)}</td>
+                <td class="num">-0</td>
+                <td class="num">0</td>
+                <td class="num">{self._quote_amount(line.get("line_total") or 0)}</td>
+            </tr>
+            """
+        empty_rows = max(0, 14 - len(lines))
+        for _ in range(empty_rows):
+            rows_html += """
+            <tr class="empty">
+                <td></td><td></td><td></td><td></td><td></td><td></td>
+            </tr>
+            """
+
+        terms_source = (notes or "").strip()
+        terms_items = []
+        if terms_source:
+            for part in terms_source.replace("\r\n", "\n").split("\n"):
+                line = part.strip().lstrip("•-*· ").strip()
+                if line:
+                    terms_items.append(line)
+        if not terms_items:
+            terms_items = list(QUOTE_TERMS_ITEMS)
+        terms_html = "".join(f"<li>{html.escape(item)}</li>" for item in terms_items)
+
+        neto = float(subtotal or 0)
+        iva = float(tax or 0)
+        total_value = float(total or 0)
+
+        return f"""
+        <html>
+        <head>
+        <meta charset="utf-8">
+        <style>
+            @page {{ margin: 8mm 7mm; size: Letter portrait; }}
+            html, body {{ background: #fff; color: #111; font-family: Arial, Helvetica, sans-serif; font-size: 11px; margin: 0; width: 760px; }}
+            .header {{ width: 100%; border-collapse: collapse; }}
+            .header td {{ vertical-align: top; border: none; padding: 0; }}
+            .logo {{ width: 110px; height: 110px; }}
+            .company {{ text-align: center; padding-top: 2px; }}
+            .company .name {{ font-size: 13px; font-weight: bold; line-height: 1.15; }}
+            .company .giro {{ font-size: 8px; font-weight: bold; margin-top: 10px; line-height: 1.3; }}
+            .company .contact {{ margin-top: 8px; font-size: 9px; line-height: 1.45; }}
+            .company .contact .lbl {{ display: inline-block; min-width: 62px; text-align: right; font-weight: bold; }}
+            .rutbox {{ border: 2px solid #ed1717; color: #ed1717; text-align: center; padding: 11px 8px 8px; height: 88px; }}
+            .rutbox .rut {{ font-size: 13px; font-weight: bold; }}
+            .rutbox .title {{ font-size: 15px; font-weight: bold; margin-top: 10px; }}
+            .rutbox .number {{ font-size: 14px; font-weight: bold; margin-top: 8px; }}
+            .rutbox .brand {{ font-size: 9px; font-weight: bold; margin-top: 14px; }}
+            .receiver {{ width: 100%; border-collapse: collapse; margin-top: 8px; }}
+            .receiver th {{ background: #ededed; text-align: left; padding: 5px 8px; border: 1px solid #111; font-size: 11px; }}
+            .receiver td.box {{ border: 1px solid #111; border-top: none; padding: 6px 8px 7px; }}
+            .split {{ width: 100%; border-collapse: collapse; }}
+            .split td {{ border: none; padding: 0; vertical-align: top; width: 50%; }}
+            .fields {{ width: auto; border-collapse: collapse; }}
+            .fields td {{ border: none; padding: 1px 0; font-size: 10px; vertical-align: top; }}
+            .fields .lbl {{ font-weight: bold; width: 100px; white-space: nowrap; padding-right: 6px; }}
+            .fields .val {{ white-space: nowrap; }}
+            .items {{ width: 100%; border: 1px solid #111; border-collapse: collapse; margin-top: 0; }}
+            .items th, .items td {{ border-left: 1px solid #111; border-right: 1px solid #111; padding: 3px 6px; font-size: 10px; }}
+            .items th {{ border-bottom: 1px solid #111; font-size: 8px; text-align: center; }}
+            .items td {{ border-top: none; border-bottom: none; }}
+            .items td.qty, .items td.num {{ text-align: right; font-weight: bold; }}
+            .items td.desc {{ font-weight: bold; text-align: left; white-space: nowrap; }}
+            .items tr.empty td {{ height: 16px; }}
+            .items tbody {{ height: 310px; }}
+            .bottom {{ width: 100%; border-collapse: collapse; margin-top: 10px; }}
+            .bottom td {{ border: 1px solid #111; vertical-align: top; padding: 8px 10px; }}
+            .bottom .terms {{ width: 66%; }}
+            .bottom .totals {{ width: 34%; }}
+            .terms h3 {{ margin: 0 0 6px; font-size: 13px; }}
+            .terms ul {{ margin: 0; padding-left: 16px; }}
+            .terms li {{ margin: 0 0 4px; text-align: justify; font-size: 10px; line-height: 1.3; }}
+            .tot {{ width: 100%; border-collapse: collapse; }}
+            .tot td {{ border: none; padding: 7px 0; font-size: 10px; font-weight: bold; }}
+            .tot .op {{ text-align: center; width: 28px; }}
+            .tot .val {{ text-align: right; }}
+            .footer {{ width: 100%; margin-top: 8px; font-size: 8px; }}
+            .footer td {{ border: none; }}
+        </style>
+        </head>
+        <body>
+            <table class="header">
+                <tr>
+                    <td style="width: 120px;">
+                        <img class="logo" src="{QUOTE_LOGO_URL}" alt="Vitrificados Chile" />
+                    </td>
+                    <td class="company">
+                        <div class="name">{QUOTE_COMPANY_NAME_1}<br>{QUOTE_COMPANY_NAME_2}</div>
+                        <div class="giro">{QUOTE_COMPANY_GIRO_1}<br>{QUOTE_COMPANY_GIRO_2}</div>
+                        <div class="contact">
+                            <div><span class="lbl">Dirección:</span> {QUOTE_COMPANY_ADDRESS}</div>
+                            <div><span class="lbl">Comuna:</span> {QUOTE_COMPANY_COMMUNE}</div>
+                            <div><span class="lbl">Correo:</span> {QUOTE_COMPANY_EMAIL}</div>
+                            <div><span class="lbl">Teléfono:</span> {QUOTE_COMPANY_PHONE}</div>
+                        </div>
+                    </td>
+                    <td style="width: 190px;">
+                        <div class="rutbox">
+                            <div class="rut">R.U.T.: {QUOTE_COMPANY_RUT}</div>
+                            <div class="title">PRESUPUESTO</div>
+                            <div class="number">N.º {html.escape(str(number))}</div>
+                            <div class="brand">{QUOTE_COMPANY_BRAND}</div>
+                        </div>
+                    </td>
+                </tr>
+            </table>
+
+            <table class="receiver">
+                <tr><th>Datos del Receptor</th></tr>
+                <tr>
+                    <td class="box">
+                        <table class="split">
+                            <tr>
+                                <td>
+                                    <table class="fields">
+                                        <tr><td class="lbl">Señor(es)</td><td class="val">: {html.escape(client_name or "-")}</td></tr>
+                                        <tr><td class="lbl">RUT</td><td class="val">: {html.escape(document_id or "-")}</td></tr>
+                                        <tr><td class="lbl">Dirección</td><td class="val">: {html.escape(client_address or "-")}</td></tr>
+                                        <tr><td class="lbl">Comuna</td><td class="val">: {html.escape(client_commune or "-")}</td></tr>
+                                        <tr><td class="lbl">Giro</td><td class="val">: {html.escape(client_giro or "-")}</td></tr>
+                                    </table>
+                                </td>
+                                <td>
+                                    <table class="fields">
+                                        <tr><td class="lbl">Fecha Venc.</td><td class="val">: {due_str}</td></tr>
+                                        <tr><td class="lbl">Fecha emisión</td><td class="val">: {issued_str}</td></tr>
+                                        <tr><td class="lbl">Ciudad</td><td class="val">: {QUOTE_COMPANY_ADDRESS}</td></tr>
+                                        <tr><td class="lbl">Forma de Pago</td><td class="val">: Transferencia</td></tr>
+                                        <tr><td class="lbl">Condiciones Vta.</td><td class="val">: No Aplica</td></tr>
+                                    </table>
+                                </td>
+                            </tr>
+                        </table>
+                    </td>
+                </tr>
+            </table>
+
+            <table class="items">
+                <thead>
+                    <tr>
+                        <th style="width: 58px;">CANTIDAD</th>
+                        <th>DESCRIPCIÓN</th>
+                        <th style="width: 72px;">PRECIO UNIT.</th>
+                        <th style="width: 62px;">DESCUENTO</th>
+                        <th style="width: 58px;">RECARGO</th>
+                        <th style="width: 72px;">TOTAL ITEM</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {rows_html}
+                </tbody>
+            </table>
+
+            <table class="bottom">
+                <tr>
+                    <td class="terms">
+                        <h3>TÉRMINOS Y CONDICIONES</h3>
+                        <ul>{terms_html}</ul>
+                    </td>
+                    <td class="totals">
+                        <table class="tot">
+                            <tr><td>SUBTOTAL</td><td class="op">(=)</td><td class="val">{self._quote_money(neto)}</td></tr>
+                            <tr><td>NETO</td><td class="op">(=)</td><td class="val">{self._quote_money(neto)}</td></tr>
+                            <tr><td>IVA (19%)</td><td class="op">(+)</td><td class="val">{self._quote_money(iva)}</td></tr>
+                            <tr><td>EXENTO</td><td class="op">(+)</td><td class="val">{self._quote_money(0)}</td></tr>
+                            <tr><td>TOTAL</td><td class="op">(=)</td><td class="val">{self._quote_money(total_value)}</td></tr>
+                        </table>
+                    </td>
+                </tr>
+            </table>
+
+            <table class="footer">
+                <tr>
+                    <td>Documento generado para Vitrificados Chile</td>
+                    <td style="text-align:right;">Página 1 de 1</td>
+                </tr>
+            </table>
+        </body>
+        </html>
+        """
+
     def generate_budget_pdf_html(
         self,
         budget_id: int,
@@ -816,136 +1084,146 @@ class TemplateClass:
         contact_email: str = None,
         delivery_address: str = None,
     ) -> str:
-        """HTML para PDF de presupuesto (misma línea visual que correos/plantillas internas: logo, tabla, totales)."""
-        vitrificado_logo_url = "https://api.lacasadelvitrificado.com/public/assets/vitrificado-logo.png"
-        budget = (
-            self.db.query(BudgetModel, CustomerModel.social_reason)
-            .join(CustomerModel, CustomerModel.id == BudgetModel.customer_id, isouter=True)
-            .filter(BudgetModel.id == budget_id)
-            .first()
-        )
+        """HTML del presupuesto con el formato oficial de Vitrificados Chile."""
+        budget = self.db.query(BudgetModel).filter(BudgetModel.id == budget_id).first()
         if not budget:
             return ""
 
-        row, customer_name = budget
-        settings = self.db.query(SettingModel).filter(SettingModel.id == 1).first()
-        company_lines = []
-        if settings:
-            if settings.shop_address:
-                company_lines.append(settings.shop_address)
-            if settings.phone:
-                company_lines.append(f"Tel: {settings.phone}")
-            if settings.identification_number:
-                company_lines.append(f"RUT: {settings.identification_number}")
+        customer = None
+        if budget.customer_id and int(budget.customer_id) != -1:
+            customer = (
+                self.db.query(CustomerModel)
+                .filter(CustomerModel.id == budget.customer_id)
+                .first()
+            )
+
+        if contact_email and (not customer or not customer.social_reason or int(budget.customer_id or 0) == -1):
+            client_name = contact_email
+        elif customer and customer.social_reason:
+            client_name = customer.social_reason
+        else:
+            client_name = "-"
+
+        client_address = (
+            (customer.address if customer and customer.address else None)
+            or (delivery_address if delivery_address and str(delivery_address).strip() else None)
+            or (customer.phone if customer and customer.phone else None)
+            or "-"
+        )
 
         products = (
-            self.db.query(BudgetProductModel, ProductModel.product)
+            self.db.query(BudgetProductModel, ProductModel.product, UnitMeasureModel.unit_measure)
             .join(ProductModel, ProductModel.id == BudgetProductModel.product_id, isouter=True)
+            .join(UnitMeasureModel, UnitMeasureModel.id == ProductModel.unit_measure_id, isouter=True)
             .filter(BudgetProductModel.budget_id == budget_id)
             .all()
         )
 
-        date_str = row.added_date.strftime("%d-%m-%Y %H:%M") if row.added_date else ""
+        lines = []
+        for budget_product, product_name, unit_measure in products:
+            qty = float(budget_product.quantity or 0)
+            line_total = float(budget_product.total or 0)
+            unit_price = (line_total / qty) if qty else 0
+            lines.append({
+                "quantity": self.format_number(qty) if qty else "0",
+                "description": self._quote_product_description(product_name, unit_measure),
+                "unit_price": unit_price,
+                "line_total": line_total,
+            })
 
-        rows_html = ""
-        for bp, pname in products:
-            name = pname or "—"
-            qty = int(bp.quantity) if bp.quantity else 0
-            line_total = int(bp.total) if bp.total is not None else 0
-            unit = round(line_total / qty, 2) if qty > 0 else 0
-            rows_html += f"""
-            <tr>
-                <td>{self.truncate_text(name, 50)}</td>
-                <td style="text-align:right;">{self.format_number(qty)}</td>
-                <td style="text-align:right;">$ {self.format_currency(unit)}</td>
-                <td style="text-align:right;">$ {self.format_currency(line_total)}</td>
-            </tr>
-            """
+        shipping = float(budget.shipping or 0)
+        if shipping > 0:
+            lines.append({
+                "quantity": "1",
+                "description": "Despacho",
+                "unit_price": shipping,
+                "line_total": shipping,
+            })
 
-        doc_note = ""
-        if document_label:
-            doc_note = f"<p><strong>Documento solicitado:</strong> {html.escape(document_label)}</p>"
+        neto = float(budget.subtotal or 0) + shipping
+        return self._render_official_quote_html(
+            number=str(budget.id),
+            client_name=str(client_name),
+            document_id=(customer.identification_number if customer and customer.identification_number else "-"),
+            client_address=str(client_address),
+            client_commune=self._customer_commune_name(customer),
+            client_giro=(customer.activity if customer and customer.activity else "-"),
+            issued_at=budget.added_date,
+            lines=lines,
+            subtotal=neto,
+            tax=budget.tax or 0,
+            total=budget.total or 0,
+        )
 
-        addr_note = ""
-        if delivery_address and str(delivery_address).strip():
-            addr_safe = html.escape(str(delivery_address).strip())
-            addr_note = f"<p style=\"font-size: 12px;\"><strong>Envío / retiro:</strong><br/>{addr_safe}</p>"
+    def generate_credit_sale_pdf_html(self, sale_id: int) -> str:
+        """PDF de pedido a crédito con el formato oficial del presupuesto."""
+        sale = self.db.query(SaleModel).filter(SaleModel.id == sale_id).first()
+        if not sale:
+            return ""
 
-        company_block = "<br>".join(company_lines) if company_lines else "VitrificadosChile"
+        customer = (
+            self.db.query(CustomerModel)
+            .filter(CustomerModel.id == sale.customer_id)
+            .first()
+        )
+        client_address = (
+            (customer.address if customer and customer.address else None)
+            or (sale.delivery_address if sale.delivery_address and str(sale.delivery_address).strip() else None)
+            or (customer.phone if customer and customer.phone else None)
+            or "-"
+        )
 
-        if contact_email and (not customer_name or getattr(row, "customer_id", None) == -1):
-            client_display = html.escape(contact_email)
-        elif customer_name:
-            client_display = html.escape(str(customer_name))
-        else:
-            client_display = "—"
+        products = (
+            self.db.query(SaleProductModel, ProductModel.product, UnitMeasureModel.unit_measure)
+            .join(ProductModel, ProductModel.id == SaleProductModel.product_id, isouter=True)
+            .join(UnitMeasureModel, UnitMeasureModel.id == ProductModel.unit_measure_id, isouter=True)
+            .filter(SaleProductModel.sale_id == sale_id)
+            .all()
+        )
 
-        html_content = f"""
-        <html>
-        <head>
-        <meta charset="utf-8">
-        <style>@page {{ margin: 2cm 1.5cm; size: A4 portrait; }}
-            body {{ font-family: Arial, sans-serif; font-size: 13px; line-height: 1.4; margin: 0; padding: 0; color: #222; }}
-            table {{ border-collapse: collapse; width: 100%; margin-top: 16px; }}
-            th, td {{ border: 1px solid #ddd; padding: 8px; text-align: left; }}
-            th {{ background-color: #f2f2f2; font-weight: bold; }}
-            .vitrificado_logo {{ width: 120px; }}
-            .title {{ text-align: center; margin: 16px 0 8px 0; }}
-            .totals {{ margin-top: 12px; width: 100%; max-width: 320px; margin-left: auto; }}
-            .totals td {{ border: none; padding: 4px 8px; text-align: right; }}
-            .muted {{ font-size: 11px; color: #555; margin-top: 24px; }}
-        </style>
-        </head>
-        <body>
-        <div style="margin-bottom: 12px;">
-            <img src="{vitrificado_logo_url}" class="vitrificado_logo" alt="VitrificadosChile" />
-        </div>
-        <div class="title"><h2>Presupuesto #{budget_id}</h2></div>
-        <div style="display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px;">
-            <div>
-                <strong>Cliente</strong><br>
-                {client_display}<br>
-            </div>
-            <div style="text-align: right;">
-                <strong>Fecha</strong><br>{date_str}
-            </div>
-        </div>
-        {doc_note}
-        {addr_note}
-        <p style="font-size: 12px;"><strong>Empresa</strong><br>{company_block}</p>
-        <table>
-            <thead>
-                <tr>
-                    <th>Producto</th>
-                    <th style="text-align:right;">Cantidad</th>
-                    <th style="text-align:right;">P. unitario</th>
-                    <th style="text-align:right;">Total línea</th>
-                </tr>
-            </thead>
-            <tbody>
-                {rows_html}
-            </tbody>
-        </table>
-        <table class="totals">
-            <tr><td>Subtotal productos</td><td>$ {self.format_currency(row.subtotal or 0)}</td></tr>
-            <tr><td>Envío</td><td>$ {self.format_currency(row.shipping or 0)}</td></tr>
-            <tr><td>IVA</td><td>$ {self.format_currency(row.tax or 0)}</td></tr>
-            <tr><td><strong>Total</strong></td><td><strong>$ {self.format_currency(row.total or 0)}</strong></td></tr>
-        </table>
-        <p class="muted">Documento referencial. Los valores y condiciones pueden ser confirmados por nuestro equipo comercial.</p>
-        </body>
-        </html>
-        """
-        return html_content
+        lines = []
+        for sale_product, product_name, unit_measure in products:
+            qty = float(sale_product.quantity or 0)
+            unit_price = float(sale_product.price or 0)
+            lines.append({
+                "quantity": self.format_number(qty) if qty else "0",
+                "description": self._quote_product_description(product_name, unit_measure),
+                "unit_price": unit_price,
+                "line_total": unit_price * qty,
+            })
 
-    def html_to_pdf_bytes(self, html: str) -> bytes:
+        shipping = float(sale.shipping_cost or 0)
+        if shipping > 0:
+            lines.append({
+                "quantity": "1",
+                "description": "Despacho",
+                "unit_price": shipping,
+                "line_total": shipping,
+            })
+
+        neto = float(sale.subtotal or 0) + shipping
+        return self._render_official_quote_html(
+            number=str(sale.id),
+            client_name=(customer.social_reason if customer and customer.social_reason else "-"),
+            document_id=(customer.identification_number if customer and customer.identification_number else "-"),
+            client_address=str(client_address),
+            client_commune=self._customer_commune_name(customer),
+            client_giro=(customer.activity if customer and customer.activity else "-"),
+            issued_at=sale.added_date,
+            lines=lines,
+            subtotal=neto,
+            tax=sale.tax or 0,
+            total=sale.total or 0,
+        )
+
+    def html_to_pdf_bytes(self, html: str, quote_layout: bool = False) -> bytes:
         path_wkhtmltopdf = '/usr/bin/wkhtmltopdf'
         
         config = pdfkit.configuration(
             wkhtmltopdf=path_wkhtmltopdf
         )
 
-        options = {
+        options = dict(QUOTE_PDF_OPTIONS) if quote_layout else {
             'enable-local-file-access': ''
         }
 

@@ -939,7 +939,7 @@ class WhatsappClass:
             return "no_pdf"
 
         try:
-            pdf_bytes = tpl.html_to_pdf_bytes(html_pdf)
+            pdf_bytes = tpl.html_to_pdf_bytes(html_pdf, quote_layout=True)
         except Exception:
             return "pdf_error"
 
@@ -3288,6 +3288,7 @@ class WhatsappClass:
                         message_type=message_type_saved,
                         status="sent",
                     )
+        return response
 
     def _save_message(self, message_id: str, recipient_phone: str, message_type: str, template_name: str = None, status: str = "sent", budget_id: int = None, sale_id: int = None):
         """
@@ -3382,3 +3383,72 @@ class WhatsappClass:
         
         messages = query.order_by(WhatsAppMessageModel.added_date.desc()).limit(limit).all()
         return messages
+
+    def send_pdf_document(self, phone: str, pdf_bytes: bytes, filename: str, caption: str = "", sale_id: int = None):
+        """Sube un PDF a WhatsApp y lo envía como documento."""
+        token = os.getenv("META_TOKEN")
+        phone_id = "790586727468909"
+        cleaned_phone = self._clean_phone_number(phone) or phone
+        if not token:
+            return {"status": "error", "message": "Falta META_TOKEN para enviar WhatsApp"}
+        if not pdf_bytes:
+            return {"status": "error", "message": "No se pudo generar el PDF"}
+
+        try:
+            upload = requests.post(
+                f"https://graph.facebook.com/v22.0/{phone_id}/media",
+                headers={"Authorization": f"Bearer {token}"},
+                data={"messaging_product": "whatsapp", "type": "application/pdf"},
+                files={"file": (filename, pdf_bytes, "application/pdf")},
+                timeout=60,
+            )
+            upload_data = upload.json() if upload.content else {}
+            media_id = upload_data.get("id")
+            if upload.status_code != 200 or not media_id:
+                print(f"[WHATSAPP_PDF] upload failed: {upload.status_code} {upload_data}")
+                return {
+                    "status": "error",
+                    "message": "No se pudo subir el PDF a WhatsApp",
+                    "response": upload_data,
+                }
+
+            payload = {
+                "messaging_product": "whatsapp",
+                "to": cleaned_phone,
+                "type": "document",
+                "document": {
+                    "id": media_id,
+                    "filename": filename,
+                    "caption": (caption or "")[:1024],
+                },
+            }
+            response = requests.post(
+                f"https://graph.facebook.com/v22.0/{phone_id}/messages",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Content-Type": "application/json",
+                },
+                json=payload,
+                timeout=60,
+            )
+            response_data = response.json() if response.content else {}
+            print(f"[WHATSAPP_PDF] send status {response.status_code}: {response_data}")
+            if response.status_code == 200:
+                message_id = ((response_data.get("messages") or [{}])[0] or {}).get("id")
+                if message_id:
+                    self._save_message(
+                        message_id=message_id,
+                        recipient_phone=cleaned_phone,
+                        message_type="document",
+                        status="sent",
+                        sale_id=sale_id,
+                    )
+                return {"status": "success", "message": "PDF enviado por WhatsApp"}
+            return {
+                "status": "error",
+                "message": "No se pudo enviar el PDF por WhatsApp",
+                "response": response_data,
+            }
+        except Exception as exc:
+            print(f"[WHATSAPP_PDF] error: {exc}")
+            return {"status": "error", "message": str(exc)}

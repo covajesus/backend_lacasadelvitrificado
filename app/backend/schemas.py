@@ -860,3 +860,8 @@ class CreditNoteConfirmRequest(BaseModel):
     action: Optional[str] = "return"
     products: Optional[List[CreditNoteExchangeProduct]] = None
     shipping_method_id: Optional[int] = None
+
+
+class CreditSaleResendRequest(BaseModel):
+    phone: Optional[str] = None
+    email: Optional[str] = None

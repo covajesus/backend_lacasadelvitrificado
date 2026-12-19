@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Depends, Query
 from app.backend.db.database import get_db
 from sqlalchemy.orm import Session
-from app.backend.schemas import UserLogin, StoreSale, SaleList, SalesReportFilter
+from app.backend.schemas import UserLogin, StoreSale, SaleList, SalesReportFilter, CreditSaleResendRequest
 from app.backend.classes.sale_class import SaleClass
 from app.backend.auth.auth_user import get_current_active_user
 from app.backend.classes.file_class import FileClass
@@ -495,6 +495,19 @@ def top_customers(
         "status": "success",
         "message": data
     }
+
+@sales.post("/resend_credit/{sale_id}")
+def resend_credit_sale(
+    sale_id: int,
+    payload: CreditSaleResendRequest,
+    session_user: UserLogin = Depends(get_current_active_user),
+    db: Session = Depends(get_db),
+):
+    data = SaleClass(db).resend_credit(sale_id, payload.phone, payload.email)
+    if data.get("status") == "error":
+        raise HTTPException(status_code=400, detail=data.get("message") or "No se pudo reenviar el presupuesto")
+    return {"message": data}
+
 
 @sales.delete("/delete/{sale_id}")
 def delete_sale(
