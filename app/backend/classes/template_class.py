@@ -18,6 +18,8 @@ from app.backend.db.models import (
     UnitMeasureModel,
 )
 from datetime import datetime, timedelta
+from pathlib import Path
+import base64
 import html
 import math
 
@@ -32,25 +34,17 @@ QUOTE_COMPANY_EMAIL = "info@vitrificadoschile.com"
 QUOTE_COMPANY_PHONE = "+56 944283565"
 QUOTE_COMPANY_BRAND = "Vitrificados Chile"
 QUOTE_VALIDITY_DAYS = 10
-QUOTE_LOGO_URL = "https://api.lacasadelvitrificado.com/public/assets/logo_circular.png"
-QUOTE_TERMS_ITEMS = (
-    "Este presupuesto incluye 3 capas vitrificado base al agua marca alemana Berger-Seidle de secado rapido.",
-    "No se realizan retiros de aserrin, excedentes de material ni escombros.",
-    "Forma de pago: 50% al comenzar los trabajos y 50% en la aplicación de la segunda capa de vitrificado.",
-    "EL RETAPE NO TIENE GARANTIA.",
-    "Reparacion exclusiva con palmetas nuevas.",
-    "La reparacion es solo una proyeccion se cobrara solo lo autorizado y ejecutado.",
-    "Esta cotizacion solo incluye la restauracion del filete existente, no incluye reposicion.",
-    "No se incluye mover vidrios, espejos, cuadros, copas ni objetos fragiles.",
-)
+QUOTE_LOGO_URL = "https://api.lacasadelvitrificado.com/public/assets/logo-bergerseidle.png"
 QUOTE_PDF_OPTIONS = {
     "page-size": "Letter",
-    "margin-top": "8mm",
-    "margin-bottom": "10mm",
-    "margin-left": "8mm",
-    "margin-right": "8mm",
+    "margin-top": "6mm",
+    "margin-bottom": "6mm",
+    "margin-left": "6mm",
+    "margin-right": "6mm",
     "encoding": "UTF-8",
     "enable-local-file-access": "",
+    "disable-smart-shrinking": "",
+    "print-media-type": "",
 }
 
 class TemplateClass:
@@ -861,6 +855,18 @@ class TemplateClass:
         commune = self.db.query(CommuneModel).filter(CommuneModel.id == customer.commune_id).first()
         return (commune.commune if commune and commune.commune else "-")
 
+    def _quote_logo_src(self) -> str:
+        candidates = [
+            Path("/var/www/api.lacasadelvitrificado.com/public/assets/logo-bergerseidle.png"),
+            Path(__file__).resolve().parents[3] / "public" / "assets" / "logo-bergerseidle.png",
+            Path(__file__).resolve().parents[4] / "frontend" / "src" / "assets" / "images" / "logo.png",
+        ]
+        for logo_path in candidates:
+            if logo_path.is_file():
+                encoded = base64.b64encode(logo_path.read_bytes()).decode("ascii")
+                return f"data:image/png;base64,{encoded}"
+        return QUOTE_LOGO_URL
+
     def _quote_product_description(self, product_name, unit_measure) -> str:
         name = (product_name or "—").strip() or "—"
         unit = (unit_measure or "").strip()
@@ -909,31 +915,22 @@ class TemplateClass:
             </tr>
             """
 
-        terms_source = (notes or "").strip()
-        terms_items = []
-        if terms_source:
-            for part in terms_source.replace("\r\n", "\n").split("\n"):
-                line = part.strip().lstrip("•-*· ").strip()
-                if line:
-                    terms_items.append(line)
-        if not terms_items:
-            terms_items = list(QUOTE_TERMS_ITEMS)
-        terms_html = "".join(f"<li>{html.escape(item)}</li>" for item in terms_items)
-
         neto = float(subtotal or 0)
         iva = float(tax or 0)
         total_value = float(total or 0)
+        logo_src = self._quote_logo_src()
 
         return f"""
         <html>
         <head>
         <meta charset="utf-8">
         <style>
-            @page {{ margin: 8mm 7mm; size: Letter portrait; }}
-            html, body {{ background: #fff; color: #111; font-family: Arial, Helvetica, sans-serif; font-size: 11px; margin: 0; width: 760px; }}
+            @page {{ margin: 6mm; size: Letter portrait; }}
+            html, body {{ background: #fff; color: #111; font-family: Arial, Helvetica, sans-serif; font-size: 11px; margin: 0; padding: 0; width: 100%; }}
+            .page {{ width: 100%; }}
             .header {{ width: 100%; border-collapse: collapse; }}
-            .header td {{ vertical-align: top; border: none; padding: 0; }}
-            .logo {{ width: 110px; height: 110px; }}
+            .header td {{ vertical-align: middle; border: none; padding: 0; }}
+            .logo {{ width: 128px; max-width: 128px; height: auto; max-height: 32px; }}
             .company {{ text-align: center; padding-top: 2px; }}
             .company .name {{ font-size: 13px; font-weight: bold; line-height: 1.15; }}
             .company .giro {{ font-size: 8px; font-weight: bold; margin-top: 10px; line-height: 1.3; }}
@@ -959,15 +956,12 @@ class TemplateClass:
             .items td {{ border-top: none; border-bottom: none; }}
             .items td.qty, .items td.num {{ text-align: right; font-weight: bold; }}
             .items td.desc {{ font-weight: bold; text-align: left; white-space: nowrap; }}
-            .items tr.empty td {{ height: 16px; }}
-            .items tbody {{ height: 310px; }}
+            .items tr.empty td {{ height: 18px; }}
+            .items tbody {{ height: 340px; }}
             .bottom {{ width: 100%; border-collapse: collapse; margin-top: 10px; }}
             .bottom td {{ border: 1px solid #111; vertical-align: top; padding: 8px 10px; }}
             .bottom .terms {{ width: 66%; }}
             .bottom .totals {{ width: 34%; }}
-            .terms h3 {{ margin: 0 0 6px; font-size: 13px; }}
-            .terms ul {{ margin: 0; padding-left: 16px; }}
-            .terms li {{ margin: 0 0 4px; text-align: justify; font-size: 10px; line-height: 1.3; }}
             .tot {{ width: 100%; border-collapse: collapse; }}
             .tot td {{ border: none; padding: 7px 0; font-size: 10px; font-weight: bold; }}
             .tot .op {{ text-align: center; width: 28px; }}
@@ -977,10 +971,11 @@ class TemplateClass:
         </style>
         </head>
         <body>
+            <div class="page">
             <table class="header">
                 <tr>
-                    <td style="width: 120px;">
-                        <img class="logo" src="{QUOTE_LOGO_URL}" alt="Vitrificados Chile" />
+                    <td style="width: 220px;">
+                        <img class="logo" src="{logo_src}" alt="Berger-Seidle" width="128" height="30" />
                     </td>
                     <td class="company">
                         <div class="name">{QUOTE_COMPANY_NAME_1}<br>{QUOTE_COMPANY_NAME_2}</div>
@@ -1051,10 +1046,7 @@ class TemplateClass:
 
             <table class="bottom">
                 <tr>
-                    <td class="terms">
-                        <h3>TÉRMINOS Y CONDICIONES</h3>
-                        <ul>{terms_html}</ul>
-                    </td>
+                    <td class="terms">&nbsp;</td>
                     <td class="totals">
                         <table class="tot">
                             <tr><td>SUBTOTAL</td><td class="op">(=)</td><td class="val">{self._quote_money(neto)}</td></tr>
@@ -1073,6 +1065,7 @@ class TemplateClass:
                     <td style="text-align:right;">Página 1 de 1</td>
                 </tr>
             </table>
+            </div>
         </body>
         </html>
         """
