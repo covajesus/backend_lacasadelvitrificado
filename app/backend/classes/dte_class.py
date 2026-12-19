@@ -376,13 +376,13 @@ class DteClass:
             return "REJECTED"
         return "PENDING"
 
-    def _lookup_issued_document_status(self, sale: SaleModel, token: str) -> str:
-        added = sale.added_date or datetime.now()
+    def _lookup_issued_folio_status(self, folio: int, dte_type_code: int, added, token: str) -> str:
+        reference_date = added or datetime.now()
         listed = self._simplefactura.fetch_issued_documents(
             token,
-            folio=int(sale.folio),
-            dte_type_code=self._sii_dte_type_code(sale.dte_type_id),
-            date_from=(added - timedelta(days=2)).strftime("%Y-%m-%d"),
+            folio=int(folio),
+            dte_type_code=int(dte_type_code),
+            date_from=(reference_date - timedelta(days=2)).strftime("%Y-%m-%d"),
             date_to=datetime.now().strftime("%Y-%m-%d"),
         )
         if listed["status_code"] != 200:
@@ -392,8 +392,8 @@ class DteClass:
         if not isinstance(data, list):
             return ""
 
-        expected_type = self._sii_dte_type_code(sale.dte_type_id)
-        expected_folio = int(sale.folio)
+        expected_type = int(dte_type_code)
+        expected_folio = int(folio)
         for document in data:
             if not isinstance(document, dict):
                 continue
@@ -414,6 +414,14 @@ class DteClass:
                 continue
             return self._classify_issued_document(document)
         return ""
+
+    def _lookup_issued_document_status(self, sale: SaleModel, token: str) -> str:
+        return self._lookup_issued_folio_status(
+            int(sale.folio),
+            self._sii_dte_type_code(sale.dte_type_id),
+            sale.added_date,
+            token,
+        )
 
     def _traces_are_epr(self, traces_body) -> bool:
         return self.classify_sii_status(traces_body) == "EPR"
@@ -468,11 +476,21 @@ class DteClass:
                 print(f"[SII_STATUS] Error venta {sale.id}: {exc}")
                 current = current or "PENDING"
 
+        credit_note_status = (sale.credit_note_sii_status or "").upper()
+        if sale.credit_note_folio and credit_note_status not in ("EPR", "REJECTED"):
+            try:
+                credit_note_status = self.refresh_credit_note_sii_status(sale)
+            except Exception as exc:
+                print(f"[SII_STATUS] Error NC venta {sale.id}: {exc}")
+                credit_note_status = credit_note_status or "PENDING"
+
         return {
             "sale_id": sale.id,
             "folio": sale.folio or 0,
             "dte_type_id": sale.dte_type_id,
             "sii_status": current or None,
+            "credit_note_folio": sale.credit_note_folio or 0,
+            "credit_note_sii_status": credit_note_status or None,
         }
 
     def refresh_sales_sii_statuses(self, sale_ids: list[int], session_user=None) -> list[dict]:
@@ -508,7 +526,21 @@ class DteClass:
             .limit(limit)
             .all()
         )
-        token = self._get_simplefactura_token() if sales else None
+        credit_note_sales = (
+            self.db.query(SaleModel)
+            .filter(SaleModel.credit_note_folio.isnot(None), SaleModel.credit_note_folio != 0)
+            .filter(
+                or_(
+                    SaleModel.credit_note_sii_status.is_(None),
+                    SaleModel.credit_note_sii_status == "",
+                    SaleModel.credit_note_sii_status == "PENDING",
+                )
+            )
+            .order_by(SaleModel.id.desc())
+            .limit(limit)
+            .all()
+        )
+        token = self._get_simplefactura_token() if sales or credit_note_sales else None
         updated = 0
         epr = 0
         rejected = 0
@@ -534,9 +566,35 @@ class DteClass:
                 details.append({"sale_id": sale.id, "folio": sale.folio, "error": str(exc)})
                 print(f"[SII_STATUS] Error venta {sale.id}: {exc}")
 
+        for idx, sale in enumerate(credit_note_sales):
+            try:
+                if sales or idx > 0:
+                    time.sleep(1.2)
+                status = self.refresh_credit_note_sii_status(sale, token)
+                updated += 1
+                if status == "EPR":
+                    epr += 1
+                elif status == "REJECTED":
+                    rejected += 1
+                else:
+                    pending += 1
+                details.append({
+                    "sale_id": sale.id,
+                    "credit_note_folio": sale.credit_note_folio,
+                    "credit_note_sii_status": status,
+                })
+            except Exception as exc:
+                errors += 1
+                details.append({
+                    "sale_id": sale.id,
+                    "credit_note_folio": sale.credit_note_folio,
+                    "error": str(exc),
+                })
+                print(f"[SII_STATUS] Error NC venta {sale.id}: {exc}")
+
         return {
             "status": "success",
-            "processed": len(sales),
+            "processed": len(sales) + len(credit_note_sales),
             "updated": updated,
             "epr": epr,
             "rejected": rejected,
@@ -614,6 +672,88 @@ class DteClass:
             self._assert_sale_access(sale, session_user)
         token = self._get_simplefactura_token()
         return self._pdf_response(sale, token)
+
+    def refresh_credit_note_sii_status(self, sale: SaleModel, token: str | None = None) -> str:
+        if not sale.credit_note_folio:
+            sale.credit_note_sii_status = None
+            return ""
+        access_token = token or self._get_simplefactura_token()
+        status = self._lookup_issued_folio_status(
+            int(sale.credit_note_folio),
+            61,
+            sale.updated_date or sale.added_date,
+            access_token,
+        )
+        if status != "EPR":
+            traces = self._simplefactura.fetch_issued_traces(
+                access_token,
+                int(sale.credit_note_folio),
+                61,
+            )
+            if traces["status_code"] == 200:
+                traces_status = self.classify_sii_status(traces["body"])
+                if traces_status == "EPR" or not status:
+                    status = traces_status
+            elif not status:
+                raise RuntimeError("No se pudo consultar el estado SII de la nota de crédito")
+        if not status:
+            status = "PENDING"
+        sale.credit_note_sii_status = status
+        sale.updated_date = datetime.now()
+        self.db.commit()
+        return status
+
+    def _assert_credit_note_epr(self, sale: SaleModel, token: str) -> None:
+        if (sale.credit_note_sii_status or "").upper() == "EPR":
+            return
+        try:
+            status = self.refresh_credit_note_sii_status(sale, token)
+        except Exception:
+            raise HTTPException(
+                status_code=409,
+                detail="No se pudo consultar el estado SII de la nota de crédito. Intente nuevamente.",
+            )
+        if status != "EPR":
+            raise HTTPException(
+                status_code=409,
+                detail="La nota de crédito aún no está en estado EPR en el SII. Espere a que el envío sea procesado para descargarla.",
+            )
+
+    def download_credit_note_by_sale(self, sale_id: int, session_user=None):
+        sale = self.db.query(SaleModel).filter(SaleModel.id == sale_id).first()
+        if not sale:
+            raise HTTPException(status_code=404, detail="Pedido no encontrado")
+        if session_user is not None:
+            self._assert_sale_access(sale, session_user)
+        if not sale.credit_note_folio:
+            raise HTTPException(status_code=409, detail="Este pedido aún no tiene nota de crédito")
+        token = self._get_simplefactura_token()
+        self._assert_credit_note_epr(sale, token)
+
+        response = self._simplefactura.fetch_pdf(token, int(sale.credit_note_folio), 61)
+        if response.status_code != 200 or not response.content:
+            raise HTTPException(
+                status_code=502,
+                detail="SimpleFactura no pudo generar el PDF de la nota de crédito.",
+            )
+        if response.content[:4] != b"%PDF":
+            raise HTTPException(
+                status_code=502,
+                detail="SimpleFactura no devolvió un PDF válido.",
+            )
+
+        filename = f"nota_credito_{sale.credit_note_folio}.pdf"
+        return Response(
+            content=response.content,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": f"attachment; filename={filename}",
+                "Content-Type": "application/pdf",
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "Pragma": "no-cache",
+                "Expires": "0",
+            },
+        )
 
     def _assert_credit_note_permission(self, session_user) -> None:
         rol_id = getattr(session_user, "rol_id", None)
@@ -848,6 +988,7 @@ class DteClass:
             )
 
         sale.credit_note_folio = credit_note_folio
+        sale.credit_note_sii_status = "PENDING"
         sale.updated_date = datetime.now()
         self.db.commit()
 

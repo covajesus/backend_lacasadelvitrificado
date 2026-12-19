@@ -227,7 +227,7 @@ class SaleClass:
             return {"status": "error", "message": f"Stock insuficiente para: {insufficient}"}
 
     def _exclude_sample_sales(self, query):
-        """Oculta pedidos internos de muestras ($0), rechazados y ventas unitarias eliminadas."""
+        """Oculta pedidos internos de muestras ($0), rechazados sin NC y ventas unitarias eliminadas."""
         sample_sale_ids = (
             self.db.query(SampleRequestModel.sale_id)
             .filter(SampleRequestModel.sale_id.isnot(None))
@@ -237,7 +237,10 @@ class SaleClass:
             .filter(UnitSaleRequestModel.sale_id.isnot(None))
         )
         return query.filter(
-            SaleModel.status_id != 3,
+            or_(
+                SaleModel.status_id != 3,
+                and_(SaleModel.credit_note_folio.isnot(None), SaleModel.credit_note_folio != 0),
+            ),
             SaleModel.total > 0,
             ~or_(
                 SaleModel.id.in_(sample_sale_ids),
@@ -372,6 +375,7 @@ class SaleClass:
                         SaleModel.dte_type_id,
                         SaleModel.sii_status,
                         SaleModel.credit_note_folio,
+                        SaleModel.credit_note_sii_status,
                         CustomerModel.social_reason.label("customer_name"),
                         CustomerModel.identification_number.label("customer_rut"),
                     )
@@ -394,6 +398,7 @@ class SaleClass:
                         SaleModel.dte_type_id,
                         SaleModel.sii_status,
                         SaleModel.credit_note_folio,
+                        SaleModel.credit_note_sii_status,
                         CustomerModel.social_reason.label("customer_name"),
                         CustomerModel.identification_number.label("customer_rut"),
                     )
@@ -471,6 +476,7 @@ class SaleClass:
                         "dte_type_id": sale.dte_type_id,
                         "sii_status": sale.sii_status,
                         "credit_note_folio": sale.credit_note_folio or 0,
+                        "credit_note_sii_status": sale.credit_note_sii_status,
                     })
 
                 return {
@@ -505,6 +511,7 @@ class SaleClass:
                         "dte_type_id": sale.dte_type_id,
                         "sii_status": sale.sii_status,
                         "credit_note_folio": sale.credit_note_folio or 0,
+                        "credit_note_sii_status": sale.credit_note_sii_status,
                     })
 
                 return serialized_data
@@ -930,6 +937,7 @@ class SaleClass:
                 SaleModel.total,
                 SaleModel.status_id,
                 SaleModel.dte_type_id,
+                SaleModel.credit_note_folio,
                 SaleModel.shipping_method_id,
                 SaleModel.payment_support,
                 SaleModel.delivery_address,
@@ -1018,6 +1026,7 @@ class SaleClass:
                     "total": resolved_total,
                     "status_id": data.status_id,
                     "dte_type_id": data.dte_type_id,
+                    "credit_note_folio": data.credit_note_folio or 0,
                     "shipping_method_id": data.shipping_method_id,
                     "payment_support": data.payment_support,
                     "delivery_address": data.delivery_address,

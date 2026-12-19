@@ -42,6 +42,18 @@ def get_sale_sii_status(
     return {"message": DteClass(db).get_sale_sii_status(sale_id, session_user)}
 
 
+@dtes.get("/download/credit_note/sale/{sale_id}")
+def download_credit_note_by_sale(
+    sale_id: int,
+    session_user: UserLogin = Depends(get_current_active_user),
+    db: Session = Depends(get_db),
+):
+    """
+    Descarga el PDF de la nota de crédito del pedido, solo si el SII está en EPR.
+    """
+    return DteClass(db).download_credit_note_by_sale(sale_id, session_user)
+
+
 @dtes.get("/download/sale/{sale_id}")
 def download_dte_by_sale(
     sale_id: int,
