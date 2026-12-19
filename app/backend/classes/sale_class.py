@@ -1795,8 +1795,7 @@ class SaleClass:
         if not pdf_bytes or pdf_bytes[:4] != b"%PDF":
             raise HTTPException(status_code=500, detail="No se pudo generar el PDF del presupuesto")
 
-        document_number = template.budget_id_for_credit_sale(sale_id) or sale_id
-        filename = f"presupuesto_{document_number}.pdf"
+        filename = f"presupuesto_{sale_id}.pdf"
         return Response(
             content=pdf_bytes,
             media_type="application/pdf",
@@ -1863,7 +1862,7 @@ class SaleClass:
                 wa_result = whatsapp.send_pdf_document(
                     phone=phone_value,
                     pdf_bytes=pdf_bytes,
-                    filename=f"presupuesto_{document_number}.pdf",
+                    filename=f"presupuesto_{sale_id}.pdf",
                     caption=caption,
                     sale_id=sale_id,
                 )
@@ -1899,7 +1898,7 @@ class SaleClass:
                     subject=f"Presupuesto #{document_number} — VitrificadosChile",
                     message=body_html,
                     pdf_bytes=pdf_bytes,
-                    pdf_filename=f"presupuesto_{document_number}.pdf",
+                    pdf_filename=f"presupuesto_{sale_id}.pdf",
                 )
                 if "correctamente" in (email_result or "").lower():
                     results["email"] = {"status": "success", "message": "Correo enviado"}

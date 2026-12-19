@@ -2792,7 +2792,7 @@ class WhatsappClass:
             total=int(sale.total or 0),
             products_text=products_text,
             pdf_bytes=self._build_credit_sale_pdf_bytes(sale_id),
-            pdf_filename=f"presupuesto_{document_number}.pdf",
+            pdf_filename=f"presupuesto_{sale_id}.pdf",
             accept_payload=f"accept_credit_{sale_id}",
             reject_payload=f"reject_credit_{sale_id}",
             budget_id=document_number if document_number != sale_id else None,
