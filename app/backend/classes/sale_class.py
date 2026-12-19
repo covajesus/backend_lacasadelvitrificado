@@ -821,6 +821,13 @@ class SaleClass:
                         or "No se pudo pasar el pedido a A crédito.",
                         "sale_id": new_sale.id,
                     }
+                try:
+                    WhatsappClass(self.db).review_credit_sale(new_sale.id)
+                except Exception as whatsapp_error:
+                    print(
+                        f"[WHATSAPP] Error al enviar revisión de presupuesto "
+                        f"del pedido a crédito {new_sale.id}: {whatsapp_error}"
+                    )
 
             return {"status": "Venta registrada exitosamente.", "sale_id": new_sale.id}
 

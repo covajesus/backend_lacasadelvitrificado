@@ -2599,9 +2599,6 @@ class WhatsappClass:
 
     def review_budget(self, budget_id: int, total: int, customer_phone: str = None, customer_name: str = None):
 
-        url = "https://graph.facebook.com/v22.0/790586727468909/messages"
-        token = os.getenv("META_TOKEN")
-
         # Presupuesto
         budget = self.db.query(BudgetModel).filter_by(id=budget_id).first()
         if not budget:
@@ -2636,18 +2633,57 @@ class WhatsappClass:
         
         products_text = ", ".join(products_list)
 
-        total_formatted = f"{total:,}".replace(",", ".")
-
         # Limpiar y formatear el número de teléfono
         phone = self._clean_phone_number(phone)
 
-        pdf_filename = f"presupuesto_{budget_id}.pdf"
-        pdf_bytes = self._build_budget_pdf_bytes(budget_id)
-        media_id = self._upload_whatsapp_pdf(pdf_bytes, pdf_filename) if pdf_bytes else None
-        if not media_id:
-            print(f"[WHATSAPP] No se envió revision_presupuesto {budget_id}: falta el PDF")
+        return self._send_review_quote_template(
+            phone=phone,
+            document_number=budget_id,
+            total=total,
+            products_text=products_text,
+            pdf_bytes=self._build_budget_pdf_bytes(budget_id),
+            pdf_filename=f"presupuesto_{budget_id}.pdf",
+            accept_payload=f"accept_{budget_id}",
+            reject_payload=f"reject_{budget_id}",
+            budget_id=budget_id,
+        )
+
+    def _build_credit_sale_pdf_bytes(self, sale_id: int) -> bytes | None:
+        from app.backend.classes.template_class import TemplateClass
+
+        template = TemplateClass(self.db)
+        html_pdf = template.generate_credit_sale_pdf_html(sale_id)
+        if not (html_pdf or "").strip():
+            print(f"[WHATSAPP] No se pudo armar el HTML del pedido a crédito {sale_id}")
+            return None
+        try:
+            return template.html_to_pdf_bytes(html_pdf, quote_layout=True)
+        except Exception as pdf_error:
+            print(f"[WHATSAPP] Error al generar PDF del pedido a crédito {sale_id}: {pdf_error}")
             return None
 
+    def _send_review_quote_template(
+        self,
+        *,
+        phone: str,
+        document_number: int,
+        total: int,
+        products_text: str,
+        pdf_bytes: bytes | None,
+        pdf_filename: str,
+        accept_payload: str,
+        reject_payload: str,
+        budget_id: int = None,
+        sale_id: int = None,
+    ):
+        url = "https://graph.facebook.com/v22.0/790586727468909/messages"
+        token = os.getenv("META_TOKEN")
+        media_id = self._upload_whatsapp_pdf(pdf_bytes, pdf_filename) if pdf_bytes else None
+        if not media_id:
+            print(f"[WHATSAPP] No se envió revision_presupuesto {document_number}: falta el PDF")
+            return None
+
+        total_formatted = f"{int(total or 0):,}".replace(",", ".")
         payload = {
             "messaging_product": "whatsapp",
             "to": phone,
@@ -2671,7 +2707,7 @@ class WhatsappClass:
                     {
                         "type": "body",
                         "parameters": [
-                            {"type": "text", "text": str(budget_id)},
+                            {"type": "text", "text": str(document_number)},
                             {"type": "text", "text": total_formatted},
                             {"type": "text", "text": products_text}
                         ]
@@ -2681,7 +2717,7 @@ class WhatsappClass:
                         "sub_type": "quick_reply",
                         "index": "0",
                         "parameters": [
-                            {"type": "payload", "payload": f"accept_{budget_id}"}
+                            {"type": "payload", "payload": accept_payload}
                         ]
                     },
                     {
@@ -2689,7 +2725,7 @@ class WhatsappClass:
                         "sub_type": "quick_reply",
                         "index": "1",
                         "parameters": [
-                            {"type": "payload", "payload": f"reject_{budget_id}"}
+                            {"type": "payload", "payload": reject_payload}
                         ]
                     }
                 ]
@@ -2704,8 +2740,7 @@ class WhatsappClass:
         response = requests.post(url, json=payload, headers=headers)
         response_data = response.json()
         print(f"[WHATSAPP] Response: {response_data}")
-        
-        # Guardar el message_id si el envío fue exitoso
+
         if response.status_code == 200 and "messages" in response_data:
             message_id = response_data["messages"][0].get("id")
             if message_id:
@@ -2715,10 +2750,80 @@ class WhatsappClass:
                     message_type="template",
                     template_name="revision_presupuesto",
                     status="sent",
-                    budget_id=budget_id
+                    budget_id=budget_id,
+                    sale_id=sale_id,
                 )
-        
+
         return response
+
+    def review_credit_sale(self, sale_id: int):
+        """Envía al cliente el WhatsApp de revisión de presupuesto con el PDF del pedido a crédito."""
+        from app.backend.core.constants import SaleStatus
+
+        sale = self.db.query(SaleModel).filter(SaleModel.id == sale_id).first()
+        if not sale:
+            return None
+        if int(sale.status_id or 0) != SaleStatus.CREDIT:
+            print(f"[WHATSAPP] Pedido {sale_id} no está a crédito; no se envía revisión")
+            return None
+
+        customer = self.db.query(CustomerModel).filter(CustomerModel.id == sale.customer_id).first()
+        if not customer or not customer.phone:
+            print(f"[WHATSAPP] Pedido a crédito {sale_id} sin teléfono de cliente")
+            return None
+
+        products = (
+            self.db.query(ProductModel.product, SaleProductModel.quantity)
+            .join(SaleProductModel, SaleProductModel.product_id == ProductModel.id)
+            .filter(SaleProductModel.sale_id == sale_id)
+            .all()
+        )
+        products_text = ", ".join(
+            f"{self._clean_text_for_whatsapp(item.product)} x {item.quantity}"
+            for item in products
+        )
+        phone = self._clean_phone_number(customer.phone)
+        return self._send_review_quote_template(
+            phone=phone,
+            document_number=sale_id,
+            total=int(sale.total or 0),
+            products_text=products_text,
+            pdf_bytes=self._build_credit_sale_pdf_bytes(sale_id),
+            pdf_filename=f"presupuesto_{sale_id}.pdf",
+            accept_payload=f"accept_credit_{sale_id}",
+            reject_payload=f"reject_credit_{sale_id}",
+            sale_id=sale_id,
+        )
+
+    def _handle_credit_sale_review_button(self, phone: str, payload: str):
+        from app.backend.core.constants import SaleStatus
+
+        parts = (payload or "").split("_")
+        if len(parts) != 3 or parts[1] != "credit":
+            return {"status": "ignored"}
+        try:
+            sale_id = int(parts[2])
+        except (TypeError, ValueError):
+            return {"status": "ignored"}
+
+        sale = self.db.query(SaleModel).filter(SaleModel.id == sale_id).first()
+        if not sale or int(sale.status_id or 0) != SaleStatus.CREDIT:
+            self.send_autoreply(phone, "⚠️ Este pedido a crédito ya no está disponible.")
+            return {"status": "ignored"}
+
+        if parts[0] == "accept":
+            self.send_autoreply(
+                phone,
+                "✅ Gracias. Tu pedido a crédito ya quedó registrado y los productos fueron reservados.\n"
+                "Te contactaremos para coordinar la entrega.",
+            )
+            return {"status": "success"}
+
+        self.send_autoreply(
+            phone,
+            "Recibimos tu respuesta. El equipo te contactará sobre este pedido a crédito.",
+        )
+        return {"status": "success"}
 
     def handle_message(self, message):
         print("📩 MENSAJE:", message)
@@ -2732,6 +2837,9 @@ class WhatsappClass:
             if not payload or "_" not in payload:
                 print(f"[WHATSAPP_HANDLE] Payload inválido o sin '_': {payload}")
                 return
+
+            if payload.startswith("accept_credit_") or payload.startswith("reject_credit_"):
+                return self._handle_credit_sale_review_button(phone, payload)
 
             action, budget_id = payload.split("_", 1)
             action = action.lower()
