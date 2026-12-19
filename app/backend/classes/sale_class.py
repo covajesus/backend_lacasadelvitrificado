@@ -15,6 +15,8 @@ from sqlalchemy import func, or_, and_
 from app.backend.classes.whatsapp_class import WhatsappClass
 from app.backend.services.promotions.promotion_pricing_service import PromotionPricingService
 from app.backend.core.constants import SaleStatus
+from fastapi import HTTPException
+from fastapi.responses import Response
 
 
 def _inventory_movement_added_at():
@@ -1768,6 +1770,41 @@ class SaleClass:
         except Exception as e:
             self.db.rollback()
             return {"status": "error", "message": f"Error al eliminar la venta: {str(e)}"}
+
+    def download_credit_pdf(self, sale_id: int):
+        """Devuelve el PDF del presupuesto de un pedido a crédito."""
+        sale = self.db.query(SaleModel).filter(SaleModel.id == sale_id).first()
+        if not sale:
+            raise HTTPException(status_code=404, detail="Pedido no encontrado")
+        if int(sale.status_id or 0) != SaleStatus.CREDIT:
+            raise HTTPException(status_code=400, detail="Solo se puede descargar el presupuesto de un pedido a crédito")
+
+        from app.backend.classes.template_class import TemplateClass
+
+        template = TemplateClass(self.db)
+        html_pdf = template.generate_credit_sale_pdf_html(sale_id)
+        if not (html_pdf or "").strip():
+            raise HTTPException(status_code=400, detail="No se pudo generar el presupuesto")
+
+        try:
+            pdf_bytes = template.html_to_pdf_bytes(html_pdf, quote_layout=True)
+        except Exception as pdf_error:
+            print(f"[CREDIT_PDF] PDF error sale {sale_id}: {pdf_error}")
+            raise HTTPException(status_code=500, detail="No se pudo generar el PDF del presupuesto")
+
+        if not pdf_bytes or pdf_bytes[:4] != b"%PDF":
+            raise HTTPException(status_code=500, detail="No se pudo generar el PDF del presupuesto")
+
+        filename = f"presupuesto_{sale_id}.pdf"
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": f"attachment; filename={filename}",
+                "Content-Type": "application/pdf",
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+            },
+        )
 
     def resend_credit(self, sale_id: int, phone: str = None, email: str = None):
         """Reenvía el presupuesto de un pedido a crédito por WhatsApp y/o correo."""

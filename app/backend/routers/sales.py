@@ -496,6 +496,15 @@ def top_customers(
         "message": data
     }
 
+@sales.get("/credit_pdf/{sale_id}")
+def download_credit_pdf(
+    sale_id: int,
+    session_user: UserLogin = Depends(get_current_active_user),
+    db: Session = Depends(get_db),
+):
+    return SaleClass(db).download_credit_pdf(sale_id)
+
+
 @sales.post("/resend_credit/{sale_id}")
 def resend_credit_sale(
     sale_id: int,
