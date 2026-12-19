@@ -852,6 +852,8 @@ class DteClass:
             "credit_note_folio": sale.credit_note_folio or 0,
             "subtotal": subtotal,
             "tax": tax,
+            "shipping_cost": sale.shipping_cost or 0,
+            "shipping_method_id": sale.shipping_method_id,
             "total": total,
             "products": products,
             "can_generate": block_reason == "",
