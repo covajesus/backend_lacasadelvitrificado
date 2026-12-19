@@ -943,15 +943,17 @@ class WhatsappClass:
         except Exception:
             return "pdf_error"
 
-        vitrificado_logo_url = "https://api.lacasadelvitrificado.com/public/assets/vitrificado-logo.png"
-        body_html = f"""
-        <html><head><meta charset="utf-8"></head>
-        <body style="font-family: Arial, sans-serif; font-size: 14px;">
-        <img src="{vitrificado_logo_url}" style="width:120px;" alt="VitrificadosChile" />
-        <p>Adjunto encontrarás el detalle de tu presupuesto en PDF.</p>
-        <p>Saludos,<br/>Equipo VitrificadosChile</p>
-        </body></html>
-        """
+        budget = self.db.query(BudgetModel).filter(BudgetModel.id == budget_id).first()
+        customer = None
+        if budget and budget.customer_id:
+            customer = self.db.query(CustomerModel).filter(CustomerModel.id == budget.customer_id).first()
+        customer_name = (customer.social_reason if customer and customer.social_reason else None) or "Cliente"
+        body_html = tpl.render_quote_email_html(
+            customer_name=customer_name,
+            document_number=budget_id,
+            total=(budget.total if budget else 0),
+            pdf_filename=f"presupuesto_{budget_id}.pdf",
+        )
 
         email_client = EmailClass(
             "bergerseidle@vitrificadoschile.com",
@@ -964,6 +966,7 @@ class WhatsappClass:
             message=body_html,
             pdf_bytes=pdf_bytes,
             pdf_filename=f"presupuesto_{budget_id}.pdf",
+            inline_logo_bytes=tpl.quote_logo_bytes(),
         )
         if "correctamente" in (result or "").lower():
             return "ok"

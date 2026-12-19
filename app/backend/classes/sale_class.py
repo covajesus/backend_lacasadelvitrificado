@@ -1881,13 +1881,12 @@ class SaleClass:
                 errors.append("El correo no es válido")
                 results["email"] = {"status": "error", "message": "El correo no es válido"}
             else:
-                body_html = f"""
-                <html><head><meta charset="utf-8"></head>
-                <body style="font-family: Arial, sans-serif; font-size: 14px;">
-                <p>Adjunto encontrarás el presupuesto #{document_number}.</p>
-                <p>Saludos,<br/>Equipo VitrificadosChile</p>
-                </body></html>
-                """
+                body_html = template.render_quote_email_html(
+                    customer_name=customer_name,
+                    document_number=document_number,
+                    total=sale.total or 0,
+                    pdf_filename=f"presupuesto_{sale_id}.pdf",
+                )
                 email_client = EmailClass(
                     "bergerseidle@vitrificadoschile.com",
                     "VitrificadosChile",
@@ -1899,6 +1898,7 @@ class SaleClass:
                     message=body_html,
                     pdf_bytes=pdf_bytes,
                     pdf_filename=f"presupuesto_{sale_id}.pdf",
+                    inline_logo_bytes=template.quote_logo_bytes(),
                 )
                 if "correctamente" in (email_result or "").lower():
                     results["email"] = {"status": "success", "message": "Correo enviado"}

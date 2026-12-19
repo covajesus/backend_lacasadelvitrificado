@@ -3,6 +3,7 @@ from typing import List, Optional
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.mime.application import MIMEApplication
+from email.mime.image import MIMEImage
 
 class EmailClass:
     def __init__(self, sender_email: str, sender_name: str, sender_password: str):
@@ -19,10 +20,11 @@ class EmailClass:
         subject: str = "",
         message: str = "",
         pdf_bytes: Optional[bytes] = None,
-        pdf_filename: str = "reporte.pdf"
+        pdf_filename: str = "reporte.pdf",
+        inline_logo_bytes: Optional[bytes] = None,
     ) -> str:
         try:
-            msg = MIMEMultipart()
+            msg = MIMEMultipart("mixed")
             msg["From"] = self.sender_email
             msg["To"] = receiver_email
             msg["Subject"] = subject
@@ -32,8 +34,14 @@ class EmailClass:
             if valid_cc:
                 msg["Cc"] = ", ".join(valid_cc)
 
-            # Agregar contenido HTML
-            msg.attach(MIMEText(message, "html"))
+            related = MIMEMultipart("related")
+            related.attach(MIMEText(message, "html"))
+            if inline_logo_bytes:
+                logo_part = MIMEImage(inline_logo_bytes, _subtype="png")
+                logo_part.add_header("Content-ID", "<quote-logo>")
+                logo_part.add_header("Content-Disposition", "inline", filename="logo-bergerseidle.png")
+                related.attach(logo_part)
+            msg.attach(related)
 
             # Adjuntar PDF si se entrega
             if pdf_bytes:

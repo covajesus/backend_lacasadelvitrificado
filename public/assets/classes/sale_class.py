@@ -15,6 +15,8 @@ from sqlalchemy import func, or_, and_
 from app.backend.classes.whatsapp_class import WhatsappClass
 from app.backend.services.promotions.promotion_pricing_service import PromotionPricingService
 from app.backend.core.constants import SaleStatus
+from fastapi import HTTPException
+from fastapi.responses import Response
 
 
 def _inventory_movement_added_at():
@@ -378,6 +380,8 @@ class SaleClass:
                         SaleModel.credit_note_sii_status,
                         CustomerModel.social_reason.label("customer_name"),
                         CustomerModel.identification_number.label("customer_rut"),
+                        CustomerModel.phone.label("customer_phone"),
+                        CustomerModel.email.label("customer_email"),
                     )
                     .join(CustomerModel, CustomerModel.id == SaleModel.customer_id, isouter=True)
                     .order_by(SaleModel.id.desc())
@@ -401,6 +405,8 @@ class SaleClass:
                         SaleModel.credit_note_sii_status,
                         CustomerModel.social_reason.label("customer_name"),
                         CustomerModel.identification_number.label("customer_rut"),
+                        CustomerModel.phone.label("customer_phone"),
+                        CustomerModel.email.label("customer_email"),
                     )
                     .join(CustomerModel, CustomerModel.id == SaleModel.customer_id, isouter=True)
                     .filter(SaleModel.customer_id == customer.id if customer else None)
@@ -471,6 +477,8 @@ class SaleClass:
                         "added_date": sale.added_date.strftime("%Y-%m-%d %H:%M:%S"),
                         "customer_name": sale.customer_name,
                         "customer_rut": sale.customer_rut,
+                        "customer_phone": sale.customer_phone or "",
+                        "customer_email": sale.customer_email or "",
                         "delivery_address": sale.delivery_address or "",
                         "folio": sale.folio or 0,
                         "dte_type_id": sale.dte_type_id,
@@ -506,6 +514,8 @@ class SaleClass:
                         "added_date": sale.added_date.strftime("%Y-%m-%d %H:%M:%S"),
                         "customer_name": sale.customer_name,
                         "customer_rut": sale.customer_rut,
+                        "customer_phone": sale.customer_phone or "",
+                        "customer_email": sale.customer_email or "",
                         "delivery_address": sale.delivery_address or "",
                         "folio": sale.folio or 0,
                         "dte_type_id": sale.dte_type_id,
@@ -813,6 +823,13 @@ class SaleClass:
                         or "No se pudo pasar el pedido a A crédito.",
                         "sale_id": new_sale.id,
                     }
+                try:
+                    WhatsappClass(self.db).review_credit_sale(new_sale.id)
+                except Exception as whatsapp_error:
+                    print(
+                        f"[WHATSAPP] Error al enviar revisión de presupuesto "
+                        f"del pedido a crédito {new_sale.id}: {whatsapp_error}"
+                    )
 
             return {"status": "Venta registrada exitosamente.", "sale_id": new_sale.id}
 
@@ -1715,6 +1732,21 @@ class SaleClass:
             # Verificar si la venta tiene un DTE generado (folio)
             if sale.folio:
                 return {"status": "error", "message": "No se puede eliminar una venta con DTE generado"}
+
+            has_inventory_movements = (
+                self.db.query(SaleProductModel)
+                .filter(SaleProductModel.sale_id == sale_id)
+                .filter(SaleProductModel.inventory_movement_id.isnot(None))
+                .first()
+                is not None
+            )
+            if int(sale.status_id or 0) == SaleStatus.CREDIT or has_inventory_movements:
+                reverse_result = self.reverse(sale_id)
+                if isinstance(reverse_result, str) and reverse_result.startswith("Error"):
+                    return {
+                        "status": "error",
+                        "message": reverse_result or "No se pudieron devolver los productos al inventario",
+                    }
             
             # Buscar todos los productos de la venta
             sale_products = (
@@ -1738,6 +1770,157 @@ class SaleClass:
         except Exception as e:
             self.db.rollback()
             return {"status": "error", "message": f"Error al eliminar la venta: {str(e)}"}
+
+    def download_credit_pdf(self, sale_id: int):
+        """Devuelve el PDF del presupuesto de un pedido a crédito."""
+        sale = self.db.query(SaleModel).filter(SaleModel.id == sale_id).first()
+        if not sale:
+            raise HTTPException(status_code=404, detail="Pedido no encontrado")
+        if int(sale.status_id or 0) != SaleStatus.CREDIT:
+            raise HTTPException(status_code=400, detail="Solo se puede descargar el presupuesto de un pedido a crédito")
+
+        from app.backend.classes.template_class import TemplateClass
+
+        template = TemplateClass(self.db)
+        html_pdf = template.generate_credit_sale_pdf_html(sale_id)
+        if not (html_pdf or "").strip():
+            raise HTTPException(status_code=400, detail="No se pudo generar el presupuesto")
+
+        try:
+            pdf_bytes = template.html_to_pdf_bytes(html_pdf, quote_layout=True)
+        except Exception as pdf_error:
+            print(f"[CREDIT_PDF] PDF error sale {sale_id}: {pdf_error}")
+            raise HTTPException(status_code=500, detail="No se pudo generar el PDF del presupuesto")
+
+        if not pdf_bytes or pdf_bytes[:4] != b"%PDF":
+            raise HTTPException(status_code=500, detail="No se pudo generar el PDF del presupuesto")
+
+        filename = f"presupuesto_{sale_id}.pdf"
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": f"attachment; filename={filename}",
+                "Content-Type": "application/pdf",
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+            },
+        )
+
+    def resend_credit(self, sale_id: int, phone: str = None, email: str = None):
+        """Reenvía el presupuesto de un pedido a crédito por WhatsApp y/o correo."""
+        sale = self.db.query(SaleModel).filter(SaleModel.id == sale_id).first()
+        if not sale:
+            return {"status": "error", "message": "Pedido no encontrado"}
+        if int(sale.status_id or 0) != SaleStatus.CREDIT:
+            return {"status": "error", "message": "Solo se pueden reenviar pedidos a crédito"}
+
+        phone_value = (phone or "").strip()
+        email_value = (email or "").strip()
+        if not phone_value and not email_value:
+            return {"status": "error", "message": "Debe indicar un celular o un correo"}
+
+        from app.backend.classes.template_class import TemplateClass
+        from app.backend.classes.email_class import EmailClass
+
+        template = TemplateClass(self.db)
+        html_pdf = template.generate_credit_sale_pdf_html(sale_id)
+        pdf_bytes = None
+        if html_pdf.strip():
+            try:
+                pdf_bytes = template.html_to_pdf_bytes(html_pdf, quote_layout=True)
+            except Exception as pdf_error:
+                print(f"[RESEND_CREDIT] PDF error sale {sale_id}: {pdf_error}")
+
+        customer = (
+            self.db.query(CustomerModel)
+            .filter(CustomerModel.id == sale.customer_id)
+            .first()
+        )
+        customer_name = (customer.social_reason if customer else None) or "Cliente"
+        document_number = template.budget_id_for_credit_sale(sale_id) or sale_id
+        products = (
+            self.db.query(ProductModel.product, SaleProductModel.quantity)
+            .join(SaleProductModel, SaleProductModel.product_id == ProductModel.id)
+            .filter(SaleProductModel.sale_id == sale_id)
+            .all()
+        )
+        products_text = ", ".join(
+            f"{(item.product or 'Producto')} x {int(item.quantity or 0)}" for item in products
+        ) or "Sin productos"
+        total_formatted = f"{int(sale.total or 0):,}".replace(",", ".")
+        caption = (
+            f"Presupuesto pedido a crédito #{sale_id} de {customer_name}. "
+            f"Productos: {products_text}. Total: ${total_formatted}."
+        )
+
+        results = {"whatsapp": None, "email": None}
+        errors = []
+
+        if phone_value:
+            whatsapp = WhatsappClass(self.db)
+            if pdf_bytes:
+                wa_result = whatsapp.send_pdf_document(
+                    phone=phone_value,
+                    pdf_bytes=pdf_bytes,
+                    filename=f"presupuesto_{sale_id}.pdf",
+                    caption=caption,
+                    sale_id=sale_id,
+                )
+            else:
+                wa_result = {"status": "error", "message": "No se pudo generar el PDF"}
+            if wa_result.get("status") != "success":
+                text_response = whatsapp.send_autoreply(phone_value, caption)
+                if getattr(text_response, "status_code", 0) == 200:
+                    wa_result = {"status": "success", "message": "WhatsApp enviado"}
+            results["whatsapp"] = wa_result
+            if wa_result.get("status") != "success":
+                errors.append(wa_result.get("message") or "Error al enviar WhatsApp")
+
+        if email_value:
+            if "@" not in email_value:
+                errors.append("El correo no es válido")
+                results["email"] = {"status": "error", "message": "El correo no es válido"}
+            else:
+                body_html = template.render_quote_email_html(
+                    customer_name=customer_name,
+                    document_number=document_number,
+                    total=sale.total or 0,
+                    pdf_filename=f"presupuesto_{sale_id}.pdf",
+                )
+                email_client = EmailClass(
+                    "bergerseidle@vitrificadoschile.com",
+                    "VitrificadosChile",
+                    "bhva zicx wfub duxg",
+                )
+                email_result = email_client.send_email(
+                    receiver_email=email_value,
+                    subject=f"Presupuesto #{document_number} — VitrificadosChile",
+                    message=body_html,
+                    pdf_bytes=pdf_bytes,
+                    pdf_filename=f"presupuesto_{sale_id}.pdf",
+                    inline_logo_bytes=template.quote_logo_bytes(),
+                )
+                if "correctamente" in (email_result or "").lower():
+                    results["email"] = {"status": "success", "message": "Correo enviado"}
+                else:
+                    results["email"] = {"status": "error", "message": email_result or "Error al enviar el correo"}
+                    errors.append(results["email"]["message"])
+
+        if errors and not (
+            (results["whatsapp"] and results["whatsapp"].get("status") == "success")
+            or (results["email"] and results["email"].get("status") == "success")
+        ):
+            return {"status": "error", "message": " ".join(errors), "results": results}
+
+        sent = []
+        if results["whatsapp"] and results["whatsapp"].get("status") == "success":
+            sent.append("WhatsApp")
+        if results["email"] and results["email"].get("status") == "success":
+            sent.append("correo")
+        message = f"Presupuesto reenviado por {' y '.join(sent)}."
+        if errors:
+            message += " " + " ".join(errors)
+        return {"status": "success", "message": message, "results": results}
 
     def get_top_customers(self, limit=10):
         """

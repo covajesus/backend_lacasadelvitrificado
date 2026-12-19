@@ -856,7 +856,7 @@ class TemplateClass:
         commune = self.db.query(CommuneModel).filter(CommuneModel.id == customer.commune_id).first()
         return (commune.commune if commune and commune.commune else "-")
 
-    def _quote_logo_src(self) -> str:
+    def _quote_logo_path(self):
         candidates = [
             Path("/var/www/api.lacasadelvitrificado.com/public/assets/logo-bergerseidle.png"),
             Path(__file__).resolve().parents[3] / "public" / "assets" / "logo-bergerseidle.png",
@@ -864,8 +864,20 @@ class TemplateClass:
         ]
         for logo_path in candidates:
             if logo_path.is_file():
-                encoded = base64.b64encode(logo_path.read_bytes()).decode("ascii")
-                return f"data:image/png;base64,{encoded}"
+                return logo_path
+        return None
+
+    def quote_logo_bytes(self):
+        logo_path = self._quote_logo_path()
+        if logo_path is None:
+            return None
+        return logo_path.read_bytes()
+
+    def _quote_logo_src(self) -> str:
+        logo_path = self._quote_logo_path()
+        if logo_path is not None:
+            encoded = base64.b64encode(logo_path.read_bytes()).decode("ascii")
+            return f"data:image/png;base64,{encoded}"
         return QUOTE_LOGO_URL
 
     def _quote_product_description(self, product_name, unit_measure) -> str:
@@ -1283,6 +1295,125 @@ class TemplateClass:
             total=sale.total or 0,
             sale_conditions="A crédito",
         )
+
+    def render_quote_email_html(
+        self,
+        *,
+        customer_name: str,
+        document_number,
+        total,
+        pdf_filename: str,
+    ) -> str:
+        """Correo HTML del presupuesto, con el PDF adjunto."""
+        safe_name = html.escape((customer_name or "Cliente").strip() or "Cliente")
+        safe_number = html.escape(str(document_number or ""))
+        safe_file = html.escape(pdf_filename or "presupuesto.pdf")
+        try:
+            total_value = int(round(float(total or 0)))
+        except (TypeError, ValueError):
+            total_value = 0
+        total_text = f"${total_value:,}".replace(",", ".")
+        logo_url = "cid:quote-logo" if self.quote_logo_bytes() else "https://lacasadelvitrificado.com/logo-bergerseidle.png"
+        company_name = html.escape(f"{QUOTE_COMPANY_NAME_1} {QUOTE_COMPANY_NAME_2}")
+        company_email = html.escape(QUOTE_COMPANY_EMAIL)
+        company_phone = html.escape(QUOTE_COMPANY_PHONE)
+        company_rut = html.escape(QUOTE_COMPANY_RUT)
+        company_city = html.escape(QUOTE_COMPANY_ADDRESS)
+        return f"""
+        <html>
+        <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <title>Presupuesto N.º {safe_number}</title>
+        </head>
+        <body style="margin:0;padding:0;background:#eef1f4;font-family:Georgia,'Times New Roman',serif;color:#1c2430;">
+          <div style="display:none;max-height:0;overflow:hidden;opacity:0;">
+            Presupuesto N.º {safe_number} · Total {total_text} · Documento PDF adjunto
+          </div>
+          <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#eef1f4;padding:32px 12px;">
+            <tr>
+              <td align="center">
+                <table role="presentation" width="640" cellpadding="0" cellspacing="0" style="max-width:640px;width:100%;background:#ffffff;border:1px solid #d5dbe3;">
+                  <tr>
+                    <td style="height:6px;background:#0b3a5b;font-size:0;line-height:0;">&nbsp;</td>
+                  </tr>
+                  <tr>
+                    <td style="padding:28px 36px 20px;border-bottom:1px solid #e4e8ee;">
+                      <table role="presentation" width="100%" cellpadding="0" cellspacing="0">
+                        <tr>
+                          <td valign="middle" style="width:58%;">
+                            <img src="{logo_url}" alt="Berger-Seidle" width="196" style="display:block;width:196px;max-width:100%;height:auto;" />
+                          </td>
+                          <td valign="middle" align="right" style="font-family:Arial,Helvetica,sans-serif;font-size:11px;line-height:1.55;color:#5c6773;letter-spacing:0.2px;">
+                            {company_name}<br/>
+                            R.U.T. {company_rut}<br/>
+                            {company_city}
+                          </td>
+                        </tr>
+                      </table>
+                    </td>
+                  </tr>
+                  <tr>
+                    <td style="padding:28px 36px 8px;font-family:Arial,Helvetica,sans-serif;">
+                      <table role="presentation" width="100%" cellpadding="0" cellspacing="0">
+                        <tr>
+                          <td style="font-size:11px;letter-spacing:1.6px;text-transform:uppercase;color:#0b3a5b;font-weight:bold;">Documento comercial</td>
+                          <td align="right" style="font-size:12px;color:#5c6773;">N.º {safe_number}</td>
+                        </tr>
+                      </table>
+                      <h1 style="margin:14px 0 0;font-family:Georgia,'Times New Roman',serif;font-size:26px;line-height:1.25;font-weight:normal;color:#12263a;">
+                        Presupuesto de trabajos y productos
+                      </h1>
+                    </td>
+                  </tr>
+                  <tr>
+                    <td style="padding:22px 36px 8px;font-family:Arial,Helvetica,sans-serif;font-size:15px;line-height:1.7;color:#2c3642;">
+                      <p style="margin:0 0 14px;">Estimado/a {safe_name}:</p>
+                      <p style="margin:0 0 14px;">
+                        Adjuntamos el presupuesto solicitado. El archivo PDF contiene el detalle de los trabajos, productos, valores e IVA correspondientes.
+                      </p>
+                    </td>
+                  </tr>
+                  <tr>
+                    <td style="padding:8px 36px 10px;">
+                      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-top:1px solid #d5dbe3;border-bottom:1px solid #d5dbe3;font-family:Arial,Helvetica,sans-serif;">
+                        <tr>
+                          <td style="padding:13px 0;font-size:13px;color:#5c6773;border-bottom:1px solid #edf0f4;">Número de presupuesto</td>
+                          <td align="right" style="padding:13px 0;font-size:13px;color:#12263a;font-weight:bold;border-bottom:1px solid #edf0f4;">{safe_number}</td>
+                        </tr>
+                        <tr>
+                          <td style="padding:13px 0;font-size:13px;color:#5c6773;border-bottom:1px solid #edf0f4;">Documento adjunto</td>
+                          <td align="right" style="padding:13px 0;font-size:13px;color:#12263a;font-weight:bold;border-bottom:1px solid #edf0f4;">{safe_file}</td>
+                        </tr>
+                        <tr>
+                          <td style="padding:14px 0;font-size:13px;color:#5c6773;">Total</td>
+                          <td align="right" style="padding:14px 0;font-size:18px;color:#0b3a5b;font-weight:bold;">{total_text}</td>
+                        </tr>
+                      </table>
+                    </td>
+                  </tr>
+                  <tr>
+                    <td style="padding:18px 36px 28px;font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.7;color:#2c3642;">
+                      <p style="margin:0 0 16px;">
+                        Si desea confirmar el trabajo o requiere alguna aclaración, puede responder este correo o contactarnos al {company_phone}.
+                      </p>
+                      <p style="margin:0;">Atentamente,</p>
+                      <p style="margin:4px 0 0;font-weight:bold;color:#0b3a5b;">Vitrificados Chile</p>
+                      <p style="margin:2px 0 0;font-size:13px;color:#5c6773;">Berger-Seidle · La Casa del Vitrificado</p>
+                    </td>
+                  </tr>
+                  <tr>
+                    <td style="background:#0b3a5b;padding:16px 36px;font-family:Arial,Helvetica,sans-serif;font-size:11px;line-height:1.6;color:#d7e2ea;">
+                      {company_email} &nbsp;·&nbsp; {company_phone} &nbsp;·&nbsp; lacasadelvitrificado.com
+                    </td>
+                  </tr>
+                </table>
+              </td>
+            </tr>
+          </table>
+        </body>
+        </html>
+        """
 
     def html_to_pdf_bytes(self, html: str, quote_layout: bool = False) -> bytes:
         path_wkhtmltopdf = '/usr/bin/wkhtmltopdf'
