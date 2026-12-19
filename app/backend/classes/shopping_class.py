@@ -28,7 +28,7 @@ from datetime import datetime
 from sqlalchemy import or_, and_, func
 
 SHOPPING_EMAIL_SENDER = "bergerseidle@vitrificadoschile.com"
-SHOPPING_EMAIL_SENDER_NAME = "VitrificadosChile"
+SHOPPING_EMAIL_SENDER_NAME = "La Casa del Vitrificado"
 SHOPPING_EMAIL_PASSWORD = "bhva zicx wfub duxg"
 
 class ShoppingClass:

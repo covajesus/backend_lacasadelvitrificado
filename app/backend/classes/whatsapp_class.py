@@ -957,12 +957,12 @@ class WhatsappClass:
 
         email_client = EmailClass(
             "bergerseidle@vitrificadoschile.com",
-            "VitrificadosChile",
+            "La Casa del Vitrificado",
             "bhva zicx wfub duxg",
         )
         result = email_client.send_email(
             receiver_email=receiver_email.strip(),
-            subject=f"Presupuesto #{budget_id} — VitrificadosChile",
+            subject=f"Presupuesto #{budget_id} — La Casa del Vitrificado",
             message=body_html,
             pdf_bytes=pdf_bytes,
             pdf_filename=f"presupuesto_{budget_id}.pdf",

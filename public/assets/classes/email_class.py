@@ -4,6 +4,7 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.mime.application import MIMEApplication
 from email.mime.image import MIMEImage
+from email.utils import formataddr
 
 class EmailClass:
     def __init__(self, sender_email: str, sender_name: str, sender_password: str):
@@ -25,7 +26,9 @@ class EmailClass:
     ) -> str:
         try:
             msg = MIMEMultipart("mixed")
-            msg["From"] = self.sender_email
+            display_name = (self.sender_name or "La Casa del Vitrificado").strip() or "La Casa del Vitrificado"
+            msg["From"] = formataddr((display_name, self.sender_email))
+            msg["Reply-To"] = formataddr((display_name, self.sender_email))
             msg["To"] = receiver_email
             msg["Subject"] = subject
 

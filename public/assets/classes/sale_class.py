@@ -1889,12 +1889,12 @@ class SaleClass:
                 )
                 email_client = EmailClass(
                     "bergerseidle@vitrificadoschile.com",
-                    "VitrificadosChile",
+                    "La Casa del Vitrificado",
                     "bhva zicx wfub duxg",
                 )
                 email_result = email_client.send_email(
                     receiver_email=email_value,
-                    subject=f"Presupuesto #{document_number} — VitrificadosChile",
+                    subject=f"Presupuesto #{document_number} — La Casa del Vitrificado",
                     message=body_html,
                     pdf_bytes=pdf_bytes,
                     pdf_filename=f"presupuesto_{sale_id}.pdf",
