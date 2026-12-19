@@ -19,6 +19,7 @@ from app.backend.db.models import (
     WhatsAppMessageModel,
     SettingModel,
     SaleModel,
+    SaleProductModel,
     CustomerProductDiscountModel,
 )
 
@@ -277,6 +278,35 @@ class WhatsappClass:
             phone = "56" + phone
         
         return phone
+
+    def _log_whatsapp_error(
+        self,
+        message: str,
+        *,
+        sale_id: int = None,
+        budget_id: int = None,
+        status_code: int = None,
+        detail: str = None,
+        request_body=None,
+        exc=None,
+        source: str = "whatsapp.revision_presupuesto",
+    ):
+        try:
+            from app.backend.classes.error_log_class import ErrorLogClass
+
+            ErrorLogClass.log(
+                message=message or "Error de WhatsApp",
+                level="error",
+                source=source,
+                method="POST",
+                path=f"/sales/resend_credit/{sale_id}" if sale_id else "/whatsapp/revision_presupuesto",
+                status_code=status_code,
+                detail=detail,
+                request_body=request_body or {"sale_id": sale_id, "budget_id": budget_id},
+                exc=exc,
+            )
+        except Exception:
+            pass
 
     def _whatsapp_recipient(self, phone):
         """Número para la API de WhatsApp: solo dígitos, con código de país y sin +."""
@@ -2693,10 +2723,22 @@ class WhatsappClass:
         products_text = (self._clean_text_for_whatsapp(products_text) or "Sin productos")[:900]
         if not recipient:
             print(f"[WHATSAPP] No se envió revision_presupuesto {document_number}: teléfono inválido")
+            self._log_whatsapp_error(
+                "El celular no es válido para WhatsApp",
+                sale_id=sale_id,
+                budget_id=budget_id,
+                detail=f"phone={phone}",
+            )
             return SimpleNamespace(status_code=0, error_message="El celular no es válido para WhatsApp")
         media_id = self._upload_whatsapp_pdf(pdf_bytes, pdf_filename) if pdf_bytes else None
         if not media_id:
             print(f"[WHATSAPP] No se envió revision_presupuesto {document_number}: falta el PDF")
+            self._log_whatsapp_error(
+                "No se pudo generar el PDF del presupuesto",
+                sale_id=sale_id,
+                budget_id=budget_id,
+                detail=f"pdf_bytes={bool(pdf_bytes)} filename={pdf_filename}",
+            )
             return SimpleNamespace(status_code=0, error_message="No se pudo generar el PDF del presupuesto")
 
         total_formatted = f"{int(float(total or 0)):,}".replace(",", ".")
@@ -2780,6 +2822,14 @@ class WhatsappClass:
         if isinstance(response_data, dict):
             meta_error = str((response_data.get("error") or {}).get("message") or "").strip()
         response.error_message = meta_error or "No se pudo enviar el WhatsApp"
+        self._log_whatsapp_error(
+            response.error_message,
+            sale_id=sale_id,
+            budget_id=budget_id,
+            status_code=getattr(response, "status_code", None),
+            detail=str(response_data)[:4000],
+            request_body={"sale_id": sale_id, "budget_id": budget_id, "phone": recipient},
+        )
         return response
 
     def review_credit_sale(self, sale_id: int):
@@ -2869,6 +2919,13 @@ class WhatsappClass:
             )
         except Exception as resend_error:
             print(f"[WHATSAPP] Error reenviando presupuesto del pedido {sale_id}: {resend_error}")
+            self._log_whatsapp_error(
+                str(resend_error) or "No se pudo enviar el WhatsApp",
+                sale_id=sale_id,
+                detail=f"sale_id={sale_id}",
+                exc=resend_error,
+                source="whatsapp.resend_credit_quote",
+            )
             return SimpleNamespace(status_code=0, error_message="No se pudo enviar el WhatsApp")
 
     def _handle_credit_sale_review_button(self, phone: str, payload: str):

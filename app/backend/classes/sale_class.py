@@ -1947,6 +1947,20 @@ class SaleClass:
             return {"status": "success", "message": message, "results": results}
         except Exception as resend_error:
             print(f"[RESEND_CREDIT] sale {sale_id}: {resend_error}")
+            try:
+                from app.backend.classes.error_log_class import ErrorLogClass
+
+                ErrorLogClass.log(
+                    message=str(resend_error) or "No se pudo reenviar el presupuesto",
+                    level="error",
+                    source="sales.resend_credit",
+                    method="POST",
+                    path=f"/sales/resend_credit/{sale_id}",
+                    detail=f"sale_id={sale_id}",
+                    exc=resend_error,
+                )
+            except Exception:
+                pass
             return {"status": "error", "message": "No se pudo reenviar el presupuesto. Inténtalo de nuevo."}
 
     def get_top_customers(self, limit=10):
