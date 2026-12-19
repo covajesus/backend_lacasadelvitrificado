@@ -278,6 +278,14 @@ class WhatsappClass:
         
         return phone
 
+    def _whatsapp_recipient(self, phone):
+        """Número para la API de WhatsApp: solo dígitos, con código de país y sin +."""
+        cleaned = self._clean_phone_number(phone)
+        digits = re.sub(r"[^\d]", "", str(cleaned or phone or ""))
+        if digits.startswith("9") and len(digits) == 9:
+            digits = "56" + digits
+        return digits or None
+
     def _clean_text_for_whatsapp(self, text):
         """
         Limpia el texto para WhatsApp:
@@ -2791,6 +2799,44 @@ class WhatsappClass:
         document_number = TemplateClass(self.db).budget_id_for_credit_sale(sale_id) or sale_id
         return self._send_review_quote_template(
             phone=phone,
+            document_number=document_number,
+            total=int(sale.total or 0),
+            products_text=products_text,
+            pdf_bytes=self._build_credit_sale_pdf_bytes(sale_id),
+            pdf_filename=f"presupuesto_{sale_id}.pdf",
+            accept_payload=f"accept_credit_{sale_id}",
+            reject_payload=f"reject_credit_{sale_id}",
+            budget_id=document_number if document_number != sale_id else None,
+            sale_id=sale_id,
+        )
+
+    def resend_credit_quote(self, sale_id: int, phone: str):
+        """Reenvía el presupuesto a crédito con la plantilla revision_presupuesto."""
+        from app.backend.core.constants import SaleStatus
+
+        sale = self.db.query(SaleModel).filter(SaleModel.id == sale_id).first()
+        if not sale or int(sale.status_id or 0) != SaleStatus.CREDIT:
+            return None
+
+        recipient = self._whatsapp_recipient(phone)
+        if not recipient:
+            return None
+
+        products = (
+            self.db.query(ProductModel.product, SaleProductModel.quantity)
+            .join(SaleProductModel, SaleProductModel.product_id == ProductModel.id)
+            .filter(SaleProductModel.sale_id == sale_id)
+            .all()
+        )
+        products_text = ", ".join(
+            f"{self._clean_text_for_whatsapp(item.product)} x {item.quantity}"
+            for item in products
+        ) or "Sin productos"
+        from app.backend.classes.template_class import TemplateClass
+
+        document_number = TemplateClass(self.db).budget_id_for_credit_sale(sale_id) or sale_id
+        return self._send_review_quote_template(
+            phone=recipient,
             document_number=document_number,
             total=int(sale.total or 0),
             products_text=products_text,

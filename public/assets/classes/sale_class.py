@@ -1816,8 +1816,19 @@ class SaleClass:
 
         phone_value = (phone or "").strip()
         email_value = (email or "").strip()
+        if phone_value in ("+569", "569", "+56"):
+            phone_value = ""
         if not phone_value and not email_value:
             return {"status": "error", "message": "Debe indicar un celular o un correo"}
+        if phone_value:
+            phone_digits = re.sub(r"\D", "", phone_value)
+            if phone_digits.startswith("9") and len(phone_digits) == 9:
+                phone_digits = "56" + phone_digits
+            if not re.fullmatch(r"569\d{8}", phone_digits):
+                return {"status": "error", "message": "El celular debe tener el formato +569 y 8 dígitos"}
+            phone_value = phone_digits
+        if email_value and not re.fullmatch(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", email_value):
+            return {"status": "error", "message": "El correo no es válido"}
 
         from app.backend.classes.template_class import TemplateClass
         from app.backend.classes.email_class import EmailClass
@@ -1858,20 +1869,11 @@ class SaleClass:
 
         if phone_value:
             whatsapp = WhatsappClass(self.db)
-            if pdf_bytes:
-                wa_result = whatsapp.send_pdf_document(
-                    phone=phone_value,
-                    pdf_bytes=pdf_bytes,
-                    filename=f"presupuesto_{sale_id}.pdf",
-                    caption=caption,
-                    sale_id=sale_id,
-                )
+            wa_response = whatsapp.resend_credit_quote(sale_id, phone_value)
+            if wa_response is not None and getattr(wa_response, "status_code", 0) == 200:
+                wa_result = {"status": "success", "message": "WhatsApp enviado"}
             else:
-                wa_result = {"status": "error", "message": "No se pudo generar el PDF"}
-            if wa_result.get("status") != "success":
-                text_response = whatsapp.send_autoreply(phone_value, caption)
-                if getattr(text_response, "status_code", 0) == 200:
-                    wa_result = {"status": "success", "message": "WhatsApp enviado"}
+                wa_result = {"status": "error", "message": "No se pudo enviar el WhatsApp"}
             results["whatsapp"] = wa_result
             if wa_result.get("status") != "success":
                 errors.append(wa_result.get("message") or "Error al enviar WhatsApp")
