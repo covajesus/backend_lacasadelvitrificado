@@ -793,6 +793,8 @@ class DteClass:
             .filter(SaleProductModel.sale_id == sale_id)
             .all()
         )
+        from app.backend.classes.inventory_stock import stock_sum_for_product
+
         products = []
         for sale_product, product in sales_products:
             quantity = int(sale_product.quantity or 0)
@@ -803,6 +805,7 @@ class DteClass:
                 "quantity": quantity,
                 "price": price,
                 "line_total": price * quantity,
+                "stock": int(stock_sum_for_product(self.db, sale_product.product_id) or 0),
             })
         return products
 
@@ -1022,7 +1025,9 @@ class DteClass:
             "message": message,
         }
 
-    def _normalize_sale_dte_type_id(self, dte_type_id) -> int:
+    def _original_document_type_id(self, dte_type_id) -> int:
+        if dte_type_id in (1, 2, 33, 39):
+            return int(dte_type_id)
         return 1 if self._sii_dte_type_code(dte_type_id) == 39 else 2
 
     def _latest_public_sale_price(self, product_id: int) -> float:
@@ -1098,7 +1103,7 @@ class DteClass:
         if failed:
             raise HTTPException(
                 status_code=409,
-                detail=f"Stock insuficiente para: {', '.join(failed)}",
+                detail="No hay productos en stock",
             )
 
     def _exchange_totals(self, sale: SaleModel, lines: list[dict]) -> tuple[float, float, float, float]:
@@ -1114,7 +1119,7 @@ class DteClass:
         new_sale = SaleModel(
             customer_id=original.customer_id,
             shipping_method_id=original.shipping_method_id,
-            dte_type_id=self._normalize_sale_dte_type_id(original.dte_type_id),
+            dte_type_id=self._original_document_type_id(original.dte_type_id),
             dte_status_id=1,
             status_id=1,
             folio=0,
@@ -1192,9 +1197,10 @@ class DteClass:
         lines, original_quantities = self._resolve_exchange_lines(sale, products)
         self._assert_exchange_stock(lines, original_quantities)
 
+        original_dte_type_id = self._original_document_type_id(sale.dte_type_id)
+        document_label = self._document_label(original_dte_type_id)
         credit_note = self.generate_credit_note(sale_id, session_user)
         sale = self.db.query(SaleModel).filter(SaleModel.id == sale_id).first()
-        document_label = self._document_label(sale.dte_type_id)
 
         try:
             new_sale = self._create_exchange_sale(sale, lines)
@@ -1222,9 +1228,16 @@ class DteClass:
 
         new_sale = self.db.query(SaleModel).filter(SaleModel.id == new_sale.id).first()
         new_sale.dte_status_id = 1
-        new_sale.dte_type_id = self._normalize_sale_dte_type_id(sale.dte_type_id)
+        new_sale.dte_type_id = original_dte_type_id
         new_sale.updated_date = datetime.now()
         self.db.commit()
+        self.db.refresh(new_sale)
+
+        if self._sii_dte_type_code(new_sale.dte_type_id) != self._sii_dte_type_code(original_dte_type_id):
+            raise HTTPException(
+                status_code=500,
+                detail=f"El nuevo pedido no conservó la {document_label} original.",
+            )
 
         new_folio = self._issue_exchange_dte(new_sale)
         message = (
