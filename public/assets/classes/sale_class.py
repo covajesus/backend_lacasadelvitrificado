@@ -371,6 +371,7 @@ class SaleClass:
                         SaleModel.folio,
                         SaleModel.dte_type_id,
                         SaleModel.sii_status,
+                        SaleModel.credit_note_folio,
                         CustomerModel.social_reason.label("customer_name"),
                         CustomerModel.identification_number.label("customer_rut"),
                     )
@@ -392,6 +393,7 @@ class SaleClass:
                         SaleModel.folio,
                         SaleModel.dte_type_id,
                         SaleModel.sii_status,
+                        SaleModel.credit_note_folio,
                         CustomerModel.social_reason.label("customer_name"),
                         CustomerModel.identification_number.label("customer_rut"),
                     )
@@ -468,6 +470,7 @@ class SaleClass:
                         "folio": sale.folio or 0,
                         "dte_type_id": sale.dte_type_id,
                         "sii_status": sale.sii_status,
+                        "credit_note_folio": sale.credit_note_folio or 0,
                     })
 
                 return {
@@ -501,6 +504,7 @@ class SaleClass:
                         "folio": sale.folio or 0,
                         "dte_type_id": sale.dte_type_id,
                         "sii_status": sale.sii_status,
+                        "credit_note_folio": sale.credit_note_folio or 0,
                     })
 
                 return serialized_data

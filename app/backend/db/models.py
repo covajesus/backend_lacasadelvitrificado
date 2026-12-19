@@ -125,6 +125,7 @@ class SaleModel(Base):
     status_id = Column(Integer)
     folio = Column(Integer, default=0)
     sii_status = Column(String(20), nullable=True)
+    credit_note_folio = Column(Integer, nullable=True)
     subtotal = Column(Float)
     tax = Column(Float)
     shipping_cost = Column(Float, default=0)

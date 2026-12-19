@@ -840,3 +840,7 @@ class StoreInternalUseRequest(BaseModel):
 
 class DteSiiStatusRequest(BaseModel):
     sale_ids: List[int]
+
+
+class CreditNoteConfirmRequest(BaseModel):
+    confirm: bool = True

@@ -1,5 +1,7 @@
 """Cliente HTTP para integración SimpleFactura."""
 
+from urllib.parse import quote
+
 import requests
 
 
@@ -7,7 +9,9 @@ class SimpleFacturaClient:
     BASE_URL = "https://api.simplefactura.cl"
     EMISOR_RUT = "77176777-K"
     BRANCH_NAME = "Casa Matriz"
+    BRANCH_PATH_FALLBACK = "Casa_Matriz"
     PRODUCTION_ENVIRONMENT = 1
+    CREDIT_NOTE_REASON_CUSTOMER_CLAIM = 2
 
     def fetch_token(self, email: str, password: str) -> dict:
         response = requests.post(
@@ -110,3 +114,27 @@ class SimpleFacturaClient:
             timeout=45,
         )
         return fallback
+
+    def issue_credit_note(self, access_token: str, payload: dict, reason: int | None = None) -> dict:
+        motivo = int(reason if reason is not None else self.CREDIT_NOTE_REASON_CUSTOMER_CLAIM)
+        headers = self._auth_headers(access_token)
+        branch_candidates = [self.BRANCH_NAME, self.BRANCH_PATH_FALLBACK]
+        last_result = {"status_code": 0, "body": {"message": "No se pudo emitir la nota de crédito"}}
+
+        for branch in branch_candidates:
+            url = (
+                f"{self.BASE_URL}/invoiceCreditDebitNotesV2/"
+                f"{quote(branch, safe='')}/{motivo}"
+            )
+            response = requests.post(url, json=payload, headers=headers, timeout=45)
+            try:
+                body = response.json()
+            except ValueError:
+                body = {"message": response.text}
+            last_result = {"status_code": response.status_code, "body": body}
+            if response.status_code == 200:
+                return last_result
+            message = str(body.get("message") or body.get("errors") or response.text or "").lower()
+            if "sucursal" not in message and response.status_code not in (404, 500):
+                return last_result
+        return last_result

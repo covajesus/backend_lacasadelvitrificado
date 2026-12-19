@@ -1,9 +1,9 @@
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 from app.backend.db.database import get_db
 from app.backend.classes.dte_class import DteClass
 from app.backend.auth.auth_user import get_current_active_user
-from app.backend.schemas import UserLogin, DteSiiStatusRequest
+from app.backend.schemas import UserLogin, DteSiiStatusRequest, CreditNoteConfirmRequest
 
 dtes = APIRouter(
     prefix="/dtes",
@@ -64,3 +64,30 @@ def download_dte(
     Descarga el PDF del DTE por folio, solo si el SII está en EPR.
     """
     return DteClass(db).download(folio, session_user)
+
+
+@dtes.get("/credit_note/sale/{sale_id}")
+def preview_credit_note(
+    sale_id: int,
+    session_user: UserLogin = Depends(get_current_active_user),
+    db: Session = Depends(get_db),
+):
+    """
+    Previsualiza la nota de crédito: pedido, total y productos a devolver.
+    """
+    return {"message": DteClass(db).preview_credit_note(sale_id, session_user)}
+
+
+@dtes.post("/credit_note/sale/{sale_id}")
+def generate_credit_note(
+    sale_id: int,
+    payload: CreditNoteConfirmRequest,
+    session_user: UserLogin = Depends(get_current_active_user),
+    db: Session = Depends(get_db),
+):
+    """
+    Emite la nota de crédito en SimpleFactura y devuelve los productos al inventario.
+    """
+    if not payload.confirm:
+        raise HTTPException(status_code=400, detail="Debe confirmar la generación de la nota de crédito")
+    return {"message": DteClass(db).generate_credit_note(sale_id, session_user)}

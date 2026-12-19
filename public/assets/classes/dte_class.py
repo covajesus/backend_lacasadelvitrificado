@@ -614,3 +614,266 @@ class DteClass:
             self._assert_sale_access(sale, session_user)
         token = self._get_simplefactura_token()
         return self._pdf_response(sale, token)
+
+    def _assert_credit_note_permission(self, session_user) -> None:
+        rol_id = getattr(session_user, "rol_id", None)
+        if rol_id not in (1, 2):
+            raise HTTPException(status_code=403, detail="No tiene permiso para generar notas de crédito")
+
+    def _sale_document_subtotal(self, sale: SaleModel):
+        if sale.shipping_method_id == 2:
+            return (sale.subtotal or 0) + (sale.shipping_cost or 0)
+        return sale.subtotal or 0
+
+    def _sale_dte_items(self, sale_id: int) -> list[dict]:
+        sales_products = (
+            self.db.query(SaleProductModel, ProductModel)
+            .join(ProductModel, SaleProductModel.product_id == ProductModel.id)
+            .filter(SaleProductModel.sale_id == sale_id)
+            .all()
+        )
+        items = []
+        for idx, (sale_product, product) in enumerate(sales_products, start=1):
+            quantity = int(sale_product.quantity or 0)
+            price = int(sale_product.price or 0)
+            items.append({
+                "NroLinDet": idx,
+                "NmbItem": product.product,
+                "QtyItem": quantity,
+                "UnmdItem": "un",
+                "PrcItem": price,
+                "MontoItem": price * quantity,
+            })
+        return items
+
+    def _credit_note_preview_products(self, sale_id: int) -> list[dict]:
+        sales_products = (
+            self.db.query(SaleProductModel, ProductModel)
+            .join(ProductModel, SaleProductModel.product_id == ProductModel.id)
+            .filter(SaleProductModel.sale_id == sale_id)
+            .all()
+        )
+        products = []
+        for sale_product, product in sales_products:
+            quantity = int(sale_product.quantity or 0)
+            price = float(sale_product.price or 0)
+            products.append({
+                "product_id": sale_product.product_id,
+                "product": product.product or "Producto",
+                "quantity": quantity,
+                "price": price,
+                "line_total": price * quantity,
+            })
+        return products
+
+    def _credit_note_block_reason(self, sale: SaleModel, refresh_status: bool = False) -> str:
+        if not sale.folio:
+            return "Este pedido aún no tiene boleta o factura emitida."
+        if sale.credit_note_folio:
+            return f"Este pedido ya tiene la nota de crédito N° {sale.credit_note_folio}."
+        if sale.status_id not in (2, 4):
+            return "Solo se puede generar nota de crédito en pedidos en proceso o entregados."
+        status = (sale.sii_status or "").upper()
+        if refresh_status and status not in ("EPR", "REJECTED"):
+            try:
+                status = self.refresh_sale_sii_status(sale)
+            except Exception:
+                status = status or "PENDING"
+        if status == "REJECTED":
+            return "El documento fue rechazado por el SII. No se puede generar la nota de crédito."
+        if status != "EPR":
+            label = self._document_label(sale.dte_type_id)
+            return f"La {label} aún no está en EPR en el SII. Espere a que el envío sea procesado."
+        return ""
+
+    def preview_credit_note(self, sale_id: int, session_user=None) -> dict:
+        sale = self.db.query(SaleModel).filter(SaleModel.id == sale_id).first()
+        if not sale:
+            raise HTTPException(status_code=404, detail="Pedido no encontrado")
+        if session_user is not None:
+            self._assert_credit_note_permission(session_user)
+            self._assert_sale_access(sale, session_user)
+
+        from app.backend.classes.sale_class import SaleClass
+
+        subtotal, tax, total = SaleClass(self.db)._resolve_sale_totals(
+            sale.id, sale.subtotal, sale.tax, sale.total
+        )
+        products = self._credit_note_preview_products(sale.id)
+        block_reason = self._credit_note_block_reason(sale, refresh_status=True)
+        customer = self.db.query(CustomerModel).filter(CustomerModel.id == sale.customer_id).first()
+        return {
+            "sale_id": sale.id,
+            "customer_name": customer.social_reason if customer else "",
+            "folio": sale.folio or 0,
+            "dte_type_id": sale.dte_type_id,
+            "document_label": self._document_label(sale.dte_type_id),
+            "sii_status": sale.sii_status,
+            "credit_note_folio": sale.credit_note_folio or 0,
+            "subtotal": subtotal,
+            "tax": tax,
+            "total": total,
+            "products": products,
+            "can_generate": block_reason == "",
+            "block_reason": block_reason,
+        }
+
+    def _build_credit_note_payload(self, sale: SaleModel) -> dict:
+        customer = self.db.query(CustomerModel).filter(CustomerModel.id == sale.customer_id).first()
+        if not customer:
+            raise HTTPException(status_code=409, detail="No se encontró el cliente del pedido")
+
+        commune = self.db.query(CommuneModel).filter(CommuneModel.id == customer.commune_id).first()
+        region = self.db.query(RegionModel).filter(RegionModel.id == customer.region_id).first()
+        items = self._sale_dte_items(sale.id)
+        if not items:
+            raise HTTPException(status_code=409, detail="El pedido no tiene productos para devolver")
+
+        today = datetime.now().strftime("%Y-%m-%d")
+        reference_date = (sale.added_date or datetime.now()).strftime("%Y-%m-%d")
+        referenced_type = str(self._sii_dte_type_code(sale.dte_type_id))
+        document_label = self._document_label(sale.dte_type_id)
+        subtotal = self._sale_document_subtotal(sale)
+
+        return {
+            "Documento": {
+                "Encabezado": {
+                    "IdDoc": {
+                        "TipoDTE": 61,
+                        "FchEmis": today,
+                        "FchVenc": today,
+                    },
+                    "Emisor": {
+                        "RUTEmisor": "77176777-K",
+                        "RznSoc": "Vitrificados Chile Compañia Limitada",
+                        "GiroEmis": "VENTA AL POR MENOR DE ARTICULOS DE FERRETERIA Y MATERIALES DE CONSTRUCCION",
+                        "DirOrigen": "Santiago",
+                        "CmnaOrigen": "Santiago",
+                    },
+                    "Receptor": {
+                        "RUTRecep": customer.identification_number,
+                        "RznSocRecep": customer.social_reason,
+                        "CorreoRecep": customer.email if customer.email else "",
+                        "DirRecep": customer.address if customer.address else "",
+                        "GiroRecep": customer.activity if customer.activity else "",
+                        "CmnaRecep": commune.commune if commune else "",
+                        "CiudadRecep": region.region if region else "",
+                    },
+                    "Totales": {
+                        "MntNeto": round(subtotal),
+                        "IVA": round(sale.tax or 0),
+                        "MntTotal": round(sale.total or 0),
+                    },
+                },
+                "Detalle": items,
+                "Referencia": [
+                    {
+                        "NroLinRef": 1,
+                        "TpoDocRef": referenced_type,
+                        "FolioRef": str(sale.folio),
+                        "FchRef": reference_date,
+                        "CodRef": 1,
+                        "RazonRef": f"Anula {document_label} {sale.folio}",
+                    }
+                ],
+            }
+        }
+
+    def _extract_simplefactura_folio(self, body) -> int:
+        if not isinstance(body, dict):
+            return 0
+        data_section = body.get("data", body)
+        if isinstance(data_section, dict):
+            folio = data_section.get("folio") or data_section.get("Folio")
+            try:
+                return int(folio or 0)
+            except (TypeError, ValueError):
+                return 0
+        return 0
+
+    def _simplefactura_error_message(self, body, fallback: str) -> str:
+        if isinstance(body, dict):
+            for key in ("message", "detail", "errors"):
+                value = body.get(key)
+                if value:
+                    return str(value)
+        if body:
+            return str(body)
+        return fallback
+
+    def generate_credit_note(self, sale_id: int, session_user=None) -> dict:
+        sale = self.db.query(SaleModel).filter(SaleModel.id == sale_id).first()
+        if not sale:
+            raise HTTPException(status_code=404, detail="Pedido no encontrado")
+        if session_user is not None:
+            self._assert_credit_note_permission(session_user)
+            self._assert_sale_access(sale, session_user)
+
+        block_reason = self._credit_note_block_reason(sale, refresh_status=True)
+        if block_reason:
+            raise HTTPException(status_code=409, detail=block_reason)
+
+        payload = self._build_credit_note_payload(sale)
+        token = self._get_simplefactura_token()
+        issued = self._simplefactura.issue_credit_note(token, payload)
+        body = issued.get("body")
+        status_code = issued.get("status_code")
+
+        try:
+            log_message = (
+                f"NC - Venta ID: {sale.id} | Status: {status_code} | "
+                f"Response: {body} | Payload: {json.dumps(payload)}"
+            )
+            if len(log_message) > 255:
+                log_message = log_message[:252] + "..."
+            self.db.add(LogsModel(log=log_message, added_date=datetime.now(), updated_date=datetime.now()))
+            self.db.commit()
+        except Exception as log_error:
+            print(f"[ERROR] No se pudo guardar log NC: {str(log_error)}")
+            self.db.rollback()
+
+        if status_code != 200:
+            raise HTTPException(
+                status_code=502,
+                detail=self._simplefactura_error_message(
+                    body, "SimpleFactura no pudo emitir la nota de crédito."
+                ),
+            )
+
+        credit_note_folio = self._extract_simplefactura_folio(body)
+        if not credit_note_folio:
+            raise HTTPException(
+                status_code=502,
+                detail="SimpleFactura emitió la nota de crédito, pero no devolvió el folio.",
+            )
+
+        sale.credit_note_folio = credit_note_folio
+        sale.updated_date = datetime.now()
+        self.db.commit()
+
+        from app.backend.classes.sale_class import SaleClass
+
+        reverse_result = SaleClass(self.db).reverse(sale.id)
+        sale = self.db.query(SaleModel).filter(SaleModel.id == sale_id).first()
+        sale.status_id = 3
+        sale.updated_date = datetime.now()
+        self.db.commit()
+
+        inventory_ok = reverse_result == "Inventory reversed successfully"
+        message = (
+            f"Nota de crédito N° {credit_note_folio} generada. "
+            "Los productos volvieron al inventario."
+        )
+        if not inventory_ok:
+            message = (
+                f"Nota de crédito N° {credit_note_folio} generada, "
+                "pero no se pudieron devolver todos los productos al inventario."
+            )
+
+        return {
+            "sale_id": sale.id,
+            "credit_note_folio": credit_note_folio,
+            "status_id": sale.status_id,
+            "inventory_returned": inventory_ok,
+            "message": message,
+        }
