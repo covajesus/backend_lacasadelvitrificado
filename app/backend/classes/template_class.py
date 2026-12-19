@@ -34,6 +34,12 @@ QUOTE_COMPANY_COMMUNE = "Santiago"
 QUOTE_COMPANY_EMAIL = "info@vitrificadoschile.com"
 QUOTE_COMPANY_PHONE = "+56 944283565"
 QUOTE_COMPANY_BRAND = "Vitrificados Chile"
+QUOTE_BANK_NAME = "Banco de Chile"
+QUOTE_ACCOUNT_TYPE = "Cuenta Corriente"
+QUOTE_ACCOUNT_NUMBER = "4081383109"
+QUOTE_ACCOUNT_NAME = "VITRIFICADOSCHILE COMPAÑÍA LIMITADA"
+QUOTE_ACCOUNT_EMAIL = "info@vitrificadoschile.com"
+QUOTE_ACCOUNT_RUT = "77.176.777-K"
 QUOTE_VALIDITY_DAYS = 10
 QUOTE_LOGO_URL = "https://api.lacasadelvitrificado.com/public/assets/logo-bergerseidle.png"
 QUOTE_PDF_OPTIONS = {
@@ -880,6 +886,37 @@ class TemplateClass:
             return f"data:image/png;base64,{encoded}"
         return QUOTE_LOGO_URL
 
+    def _quote_setting_value(self, setting, field: str, fallback: str) -> str:
+        value = getattr(setting, field, None) if setting is not None else None
+        text = str(value).strip() if value is not None else ""
+        return text or fallback
+
+    def _quote_bank_details_html(self) -> str:
+        setting = None
+        if self.db is not None:
+            try:
+                setting = self.db.query(SettingModel).filter(SettingModel.id == 1).first()
+            except Exception:
+                setting = None
+
+        bank = html.escape(self._quote_setting_value(setting, "bank", QUOTE_BANK_NAME))
+        account_type = html.escape(self._quote_setting_value(setting, "account_type", QUOTE_ACCOUNT_TYPE))
+        account_number = html.escape(self._quote_setting_value(setting, "account_number", QUOTE_ACCOUNT_NUMBER))
+        account_name = html.escape(self._quote_setting_value(setting, "account_name", QUOTE_ACCOUNT_NAME))
+        account_email = html.escape(self._quote_setting_value(setting, "account_email", QUOTE_ACCOUNT_EMAIL))
+        account_rut = html.escape(self._quote_setting_value(setting, "identification_number", QUOTE_ACCOUNT_RUT))
+        return f"""
+            <div class="bank">
+                <div class="title">Datos para transferencia</div>
+                <div class="row"><span class="lbl">Banco:</span> {bank}</div>
+                <div class="row"><span class="lbl">Tipo de cuenta:</span> {account_type}</div>
+                <div class="row"><span class="lbl">N° de cuenta:</span> <span class="account">{account_number}</span></div>
+                <div class="row"><span class="lbl">Titular:</span> {account_name}</div>
+                <div class="row"><span class="lbl">RUT:</span> {account_rut}</div>
+                <div class="row"><span class="lbl">Correo:</span> {account_email}</div>
+            </div>
+        """
+
     def _quote_product_description(self, product_name, unit_measure) -> str:
         name = (product_name or "—").strip() or "—"
         unit = (unit_measure or "").strip()
@@ -976,6 +1013,11 @@ class TemplateClass:
             .bottom td {{ border: 1px solid #111; vertical-align: top; padding: 8px 10px; }}
             .bottom .terms {{ width: 66%; }}
             .bottom .totals {{ width: 34%; }}
+            .bank {{ font-size: 10px; line-height: 1.45; }}
+            .bank .title {{ font-weight: bold; margin-bottom: 6px; }}
+            .bank .row {{ margin: 2px 0; }}
+            .bank .lbl {{ font-weight: bold; }}
+            .bank .account {{ font-weight: bold; font-size: 12px; }}
             .tot {{ width: 100%; border-collapse: collapse; }}
             .tot td {{ border: none; padding: 7px 0; font-size: 10px; font-weight: bold; }}
             .tot .op {{ text-align: center; width: 28px; }}
@@ -1060,7 +1102,7 @@ class TemplateClass:
 
             <table class="bottom">
                 <tr>
-                    <td class="terms">&nbsp;</td>
+                    <td class="terms">{self._quote_bank_details_html()}</td>
                     <td class="totals">
                         <table class="tot">
                             <tr><td>SUBTOTAL</td><td class="op">(=)</td><td class="val">{self._quote_money(neto)}</td></tr>
