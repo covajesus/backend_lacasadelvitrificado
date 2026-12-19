@@ -308,6 +308,7 @@ class StoreBudget(BaseModel):
     shipping: Optional[int] = 0
     tax: int
     total: int
+    is_credit: Optional[int] = 0
 
     @validator("products")
     def validate_products(cls, value):
@@ -339,6 +340,7 @@ class StoreBudgetWithoutCustomer(BaseModel):
     shipping: Optional[int] = 0
     tax: int
     total: int
+    is_credit: Optional[int] = 0
 
     @validator("products")
     def validate_products(cls, value):
@@ -370,6 +372,8 @@ class StoreSale(BaseModel):
     cart: List[CartItem]
     shipping_method_id: int
     coupon_code: Optional[str] = None
+    dte_status_id: Optional[int] = None
+    is_credit: Optional[int] = 0
 
     @classmethod
     def as_form(
@@ -384,6 +388,8 @@ class StoreSale(BaseModel):
         cart: str = Form(...),
         shipping_method_id: int = Form(...),
         coupon_code: Optional[str] = Form(None),
+        dte_status_id: Optional[int] = Form(None),
+        is_credit: Optional[int] = Form(0),
     ):
         try:
             # Parse the cart JSON string
@@ -440,6 +446,8 @@ class StoreSale(BaseModel):
                 cart=validated_cart,
                 shipping_method_id=shipping_method_id,
                 coupon_code=(coupon_code or '').strip().upper() or None,
+                dte_status_id=dte_status_id,
+                is_credit=int(is_credit or 0),
             )
         except json.JSONDecodeError as e:
             raise ValueError(f"Invalid JSON in cart field: {str(e)}")

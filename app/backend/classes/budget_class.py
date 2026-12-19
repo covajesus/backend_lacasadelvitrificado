@@ -138,12 +138,19 @@ class BudgetClass:
             enriched.append(row)
         return enriched
 
+    def _credit_flag(self, value) -> int:
+        try:
+            return 1 if int(value or 0) == 1 else 0
+        except (TypeError, ValueError):
+            return 0
+
     def serialize_budget(self, budget_row):
         return {
             "id": budget_row.id,
             "customer_id": budget_row.customer_id,
             "customer_name": budget_row.customer_name,
             "status_id": budget_row.status_id if hasattr(budget_row, "status_id") else None,
+            "is_credit": self._credit_flag(getattr(budget_row, "is_credit", 0)),
             "subtotal": budget_row.subtotal,
             "shipping": budget_row.shipping if budget_row.shipping is not None else 0,
             "tax": budget_row.tax,
@@ -171,6 +178,7 @@ class BudgetClass:
                     BudgetModel.customer_id,
                     CustomerModel.social_reason.label("customer_name"),
                     BudgetModel.status_id,
+                    BudgetModel.is_credit,
                     BudgetModel.subtotal,
                     BudgetModel.shipping,
                     BudgetModel.tax,
@@ -252,6 +260,7 @@ class BudgetClass:
                     BudgetModel.customer_id,
                     CustomerModel.social_reason.label("customer_name"),
                     BudgetModel.status_id,
+                    BudgetModel.is_credit,
                     BudgetModel.subtotal,
                     BudgetModel.shipping,
                     BudgetModel.tax,
@@ -339,6 +348,7 @@ class BudgetClass:
             new_budget = BudgetModel(
                 customer_id=budget_inputs.customer_id,
                 status_id=0,
+                is_credit=self._credit_flag(getattr(budget_inputs, "is_credit", 0)),
                 subtotal=subtotal,
                 shipping=shipping,
                 tax=tax,
@@ -434,6 +444,7 @@ class BudgetClass:
 
             budget.customer_id = budget_inputs.customer_id
             budget.status_id = 0
+            budget.is_credit = self._credit_flag(getattr(budget_inputs, "is_credit", 0))
             budget.subtotal = calculated_subtotal
             budget.shipping = shipping
             budget.tax = tax
@@ -508,6 +519,7 @@ class BudgetClass:
             new_budget = BudgetModel(
                 customer_id=-1,  # Valor especial para indicar que no hay cliente guardado
                 status_id=0,
+                is_credit=self._credit_flag(getattr(budget_inputs, "is_credit", 0)),
                 subtotal=subtotal,
                 shipping=shipping,
                 tax=tax,
@@ -698,6 +710,22 @@ class BudgetClass:
 
             self.db.commit()
             self.db.refresh(new_sale)
+
+            if self._credit_flag(getattr(budget, "is_credit", 0)) == 1:
+                from app.backend.classes.sale_class import SaleClass
+
+                credit_result = SaleClass(self.db).mark_as_credit(new_sale.id)
+                if credit_result.get("status") == "error":
+                    print(
+                        f"[BUDGET_ACCEPT] Presupuesto {budget_id} aceptado, "
+                        f"pero no se pudo pasar a A crédito: {credit_result.get('message')}"
+                    )
+                    return {
+                        "status": "error",
+                        "message": credit_result.get("message")
+                        or "El presupuesto se aceptó, pero no se pudo pasar el pedido a A crédito.",
+                        "sale_id": new_sale.id,
+                    }
 
             print(f"[BUDGET_ACCEPT] Presupuesto aceptado exitosamente. Sale ID: {new_sale.id}")
             return {"status": "success", "sale_id": new_sale.id}

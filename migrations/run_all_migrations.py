@@ -13,6 +13,7 @@ MIGRATIONS = [
     'run_add_sales_coupon_code.py',
     'run_add_advertising_campaigns.py',
     'run_add_advertising_promotion_id.py',
+    'run_add_budgets_is_credit.py',
 ]
 
 

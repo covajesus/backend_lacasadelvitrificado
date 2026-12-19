@@ -9,6 +9,7 @@ class SaleStatus:
     IN_PROCESS = 2
     REJECTED = 3
     DELIVERED = 4
+    CREDIT = 6  # A crédito: inventario ya descontado; DTE se emite al entregar
 
 
 class RequestReasonPrefix(str, Enum):

@@ -156,6 +156,7 @@ class BudgetModel(Base):
     customer_id = Column(Integer)
     # dte_type_id = Column(Integer)  # Descomentar cuando se agregue la columna en la BD
     status_id = Column(Integer, default=0)
+    is_credit = Column(Integer, default=0)
     subtotal = Column(Integer)
     shipping = Column(Integer, default=0)
     tax = Column(Integer)

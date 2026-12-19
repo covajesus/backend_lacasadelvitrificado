@@ -725,11 +725,21 @@ class SaleClass:
             coupon_code = None
             if sale_inputs.rol_id not in (1, 2) and getattr(sale_inputs, 'coupon_code', None):
                 coupon_code = (sale_inputs.coupon_code or '').strip().upper() or None
+
+            is_credit = (
+                int(getattr(sale_inputs, "is_credit", 0) or 0) == 1
+                and admin_for_customer
+                and status_id == SaleStatus.PAYMENT_REVIEW
+            )
+            requested_dte_status_id = getattr(sale_inputs, "dte_status_id", None)
+            if requested_dte_status_id is None and is_credit:
+                requested_dte_status_id = 1
   
             new_sale = SaleModel(
                 customer_id=customer_id,
                 shipping_method_id=sale_inputs.shipping_method_id,
                 dte_type_id=sale_inputs.document_type_id,
+                dte_status_id=requested_dte_status_id,
                 status_id=status_id,
                 subtotal=subtotal,
                 tax=tax,
@@ -793,6 +803,16 @@ class SaleClass:
                     f"[WHATSAPP ALERT] Omitida para orden {new_sale.id} "
                     "(retiro en tienda / shipping_method_id=1)"
                 )
+
+            if is_credit:
+                credit_result = self.mark_as_credit(new_sale.id)
+                if credit_result.get("status") == "error":
+                    return {
+                        "status": "error",
+                        "message": credit_result.get("message")
+                        or "No se pudo pasar el pedido a A crédito.",
+                        "sale_id": new_sale.id,
+                    }
 
             return {"status": "Venta registrada exitosamente.", "sale_id": new_sale.id}
 
@@ -1096,8 +1116,8 @@ class SaleClass:
             return "Sale already in this status"
 
         try:
-            # Si se acepta el pago (status_id = 2), procesar productos
-            if status_id == 2:
+            # Si se acepta el pago (status_id = 2) o se marca A crédito (6), procesar productos
+            if status_id in (SaleStatus.IN_PROCESS, SaleStatus.CREDIT):
                 # Primero verificar TODOS los productos de la venta para debugging
                 all_sale_products = (
                     self.db.query(SaleProductModel)
@@ -1307,11 +1327,99 @@ class SaleClass:
                 raise Exception(f"La venta está siendo procesada por otro proceso. Error: {error_message}")
             return {"status": "error", "message": error_message}
 
+    def mark_as_credit(self, sale_id: int):
+        """Pasa la venta a A crédito y descuenta inventario de inmediato."""
+        change_result = self.change_status(sale_id, SaleStatus.CREDIT)
+        if change_result == "Sale already in this status":
+            return {"status": "success", "message": "La venta ya está a crédito"}
+        if change_result == "No data found":
+            return {"status": "error", "message": "Venta no encontrada"}
+        if isinstance(change_result, dict) and change_result.get("status") == "error":
+            return change_result
+        if change_result == "Sale updated successfully":
+            return {"status": "success", "message": "Pedido marcado a crédito"}
+        return {"status": "error", "message": str(change_result)}
+
+    def _sale_has_folio(self, sale) -> bool:
+        try:
+            return int(sale.folio or 0) > 0
+        except (TypeError, ValueError):
+            return False
+
+    def issue_sale_dte(self, sale_id: int):
+        """Emite boleta o factura si la venta está marcada Con DTE y aún no tiene folio."""
+        sale = self.db.query(SaleModel).filter(SaleModel.id == sale_id).first()
+        if not sale:
+            return {"status": "error", "message": "Venta no encontrada"}
+
+        if int(sale.dte_status_id or 0) != 1:
+            return {"status": "success", "skipped": True, "folio": sale.folio or 0}
+
+        if self._sale_has_folio(sale):
+            return {"status": "success", "folio": int(sale.folio), "skipped": True}
+
+        from app.backend.classes.dte_class import DteClass
+
+        folio = DteClass(self.db).generate_dte(sale.id)
+        if not folio or int(folio) <= 0:
+            return {
+                "status": "error",
+                "message": "No se pudo generar la boleta o factura.",
+            }
+
+        sale.folio = int(folio)
+        sale.sii_status = "PENDING"
+        sale.updated_date = datetime.now()
+        self.db.commit()
+        self.db.refresh(sale)
+
+        try:
+            customer = (
+                self.db.query(CustomerModel)
+                .filter(CustomerModel.id == sale.customer_id)
+                .first()
+            )
+            if customer and customer.phone:
+                dte_type = (
+                    "Boleta Electrónica"
+                    if sale.dte_type_id in (1, 39)
+                    else "Factura Electrónica"
+                )
+                date_formatted = (
+                    sale.added_date.strftime("%d-%m-%Y") if sale.added_date else ""
+                )
+                WhatsappClass(self.db).send_dte(
+                    customer_phone=customer.phone,
+                    dte_type=dte_type,
+                    folio=sale.folio,
+                    date=date_formatted,
+                    amount=int(sale.total or 0),
+                    dynamic_value=sale.folio,
+                    sale_id=sale.id,
+                )
+        except Exception as whatsapp_error:
+            print(f"[ISSUE_DTE] WhatsApp DTE error for sale {sale.id}: {whatsapp_error}")
+
+        return {"status": "success", "folio": int(sale.folio)}
+
     def delivered_order(self, order_id: int):
         """
         Mark sale/order as delivered (``status_id`` = ``SaleStatus.DELIVERED``)
         and notify the customer via WhatsApp when a phone number exists.
+        Credit orders emit boleta/factura before moving to delivered.
         """
+        sale = self.db.query(SaleModel).filter(SaleModel.id == order_id).first()
+        if not sale:
+            return {"status": "error", "message": "Order not found"}
+
+        from_credit = int(sale.status_id or 0) == SaleStatus.CREDIT
+        issued_folio = None
+        if from_credit:
+            dte_result = self.issue_sale_dte(order_id)
+            if dte_result.get("status") == "error":
+                return dte_result
+            issued_folio = dte_result.get("folio")
+
         change_result = self.change_status(order_id, SaleStatus.DELIVERED)
 
         if isinstance(change_result, dict) and change_result.get("status") == "error":
@@ -1344,6 +1452,12 @@ class SaleClass:
         except Exception as e:
             print(f"[DELIVERED_ORDER] WhatsApp error for order {order_id}: {e}")
 
+        if from_credit and issued_folio:
+            return {
+                "status": "success",
+                "message": "Order marked as delivered",
+                "folio": issued_folio,
+            }
         return {"status": "success", "message": "Order marked as delivered"}
 
     def get_sales_report(self, start_date=None, end_date=None):
