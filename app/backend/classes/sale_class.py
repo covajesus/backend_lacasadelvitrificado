@@ -2116,8 +2116,7 @@ class SaleClass:
             query = query.filter(SaleModel.added_date >= desde_dt)
         if hasta_dt:
             query = query.filter(SaleModel.added_date <= hasta_dt)
-        if status_id not in (None, "", 0):
-            query = query.filter(SaleModel.status_id == int(status_id))
+        query = query.filter(SaleModel.status_id == SaleStatus.DELIVERED)
         if customer_id not in (None, "", 0):
             query = query.filter(SaleModel.customer_id == int(customer_id))
 
