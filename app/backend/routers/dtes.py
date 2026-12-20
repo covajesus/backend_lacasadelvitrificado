@@ -69,13 +69,13 @@ def download_dte_by_sale(
 @dtes.get("/download/{folio}")
 def download_dte(
     folio: int,
-    session_user: UserLogin = Depends(get_current_active_user),
     db: Session = Depends(get_db),
 ):
     """
-    Descarga el PDF del DTE por folio, solo si el SII está en EPR.
+    Descarga pública del PDF por folio, usada por el botón de WhatsApp.
+    Solo entrega el archivo si el SII está en EPR.
     """
-    return DteClass(db).download(folio, session_user)
+    return DteClass(db).download(folio)
 
 
 @dtes.get("/credit_note/sale/{sale_id}")

@@ -2382,6 +2382,7 @@ class WhatsappClass:
 
         # Formatear el número de teléfono
         customer_phone_formatted = self._whatsapp_recipient(customer_phone) or self._clean_phone_number(customer_phone)
+        amount_formatted = f"{int(float(amount or 0)):,}".replace(",", ".")
 
         payload = {
             "messaging_product": "whatsapp",
@@ -2397,7 +2398,7 @@ class WhatsappClass:
                             {"type": "text", "text": dte_type}, 
                             {"type": "text", "text": str(folio)},       # N° Boleta/Factura
                             {"type": "text", "text": date},             # Fecha
-                            {"type": "text", "text": str(amount)},      # Monto
+                            {"type": "text", "text": amount_formatted}, # Monto
                         ]
                     },
                     {
