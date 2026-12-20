@@ -408,22 +408,22 @@ def resend_budget_whatsapp(
             )
         
         response_data = response.json() if hasattr(response, 'json') else {}
-        
-        # Verificar si el envío fue exitoso
-        if response.status_code == 200:
-            return {
-                "status": "success",
-                "message": "Mensaje de WhatsApp reenviado exitosamente",
-                "budget_id": budget_id,
-                "response": response_data
-            }
-        else:
-            return {
-                "status": "error",
-                "message": f"Error al enviar WhatsApp. Código: {response.status_code}",
-                "budget_id": budget_id,
-                "response": response_data
-            }
+        delivery_failed = (
+            getattr(response, "status_code", 0) != 200
+            or getattr(response, "delivery_status", None) == "failed"
+        )
+        if delivery_failed:
+            raise HTTPException(
+                status_code=400,
+                detail=getattr(response, "error_message", None) or "No se pudo enviar el WhatsApp",
+            )
+
+        return {
+            "status": "success",
+            "message": "Mensaje de WhatsApp reenviado exitosamente",
+            "budget_id": budget_id,
+            "response": response_data
+        }
             
     except HTTPException:
         raise

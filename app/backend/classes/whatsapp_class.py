@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from pathlib import Path
 from dotenv import load_dotenv
 from datetime import datetime
+import time
 from app.backend.classes.setting_class import SettingClass
 from app.backend.db.models import (
     UserModel,
@@ -2687,6 +2688,7 @@ class WhatsappClass:
             accept_payload=f"accept_{budget_id}",
             reject_payload=f"reject_{budget_id}",
             budget_id=budget_id,
+            customer_name=customer_name_used,
         )
 
     def _build_credit_sale_pdf_bytes(self, sale_id: int) -> bytes | None:
@@ -2703,6 +2705,190 @@ class WhatsappClass:
             print(f"[WHATSAPP] Error al generar PDF del pedido a crédito {sale_id}: {pdf_error}")
             return None
 
+    def _whatsapp_send_result(self, status_code, data=None, error_message=None, delivery_status=None):
+        result = SimpleNamespace(
+            status_code=status_code,
+            error_message=error_message,
+            delivery_status=delivery_status,
+            content=True,
+        )
+        result.json = lambda payload=data or {}: payload
+        return result
+
+    def _friendly_whatsapp_delivery_error(self, error_code, error_message=None):
+        code = str(error_code or "").strip()
+        if code == "131049":
+            return (
+                "WhatsApp no entregó el mensaje porque Meta limitó las plantillas a este número."
+            )
+        if code == "131047":
+            return (
+                "El cliente no tiene una conversación de WhatsApp abierta en las últimas 24 horas."
+            )
+        return (error_message or "WhatsApp no entregó el mensaje.").strip()
+
+    def _wait_for_saved_message(self, message_id: str, timeout_seconds: float = 6):
+        if not message_id:
+            return None
+        deadline = time.time() + timeout_seconds
+        saved = None
+        while time.time() < deadline:
+            try:
+                self.db.expire_all()
+                saved = (
+                    self.db.query(WhatsAppMessageModel)
+                    .filter(WhatsAppMessageModel.message_id == message_id)
+                    .first()
+                )
+            except Exception as wait_error:
+                print(f"[WHATSAPP] No se pudo leer el estado del mensaje {message_id}: {wait_error}")
+                return saved
+            if saved and saved.status in ("delivered", "read", "failed"):
+                return saved
+            time.sleep(0.5)
+        return saved
+
+    def _graph_send_whatsapp_payload(self, payload: dict):
+        token = os.getenv("META_TOKEN")
+        response = requests.post(
+            "https://graph.facebook.com/v22.0/790586727468909/messages",
+            json=payload,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+            },
+            timeout=60,
+        )
+        data = response.json() if response.content else {}
+        return response, data
+
+    def _send_review_quote_session(
+        self,
+        *,
+        phone: str,
+        document_number: int,
+        total: int,
+        products_text: str,
+        pdf_bytes: bytes | None,
+        pdf_filename: str,
+        accept_payload: str,
+        reject_payload: str,
+        budget_id: int = None,
+        sale_id: int = None,
+        customer_name: str = None,
+    ):
+        recipient = self._whatsapp_recipient(phone) or re.sub(r"[^\d]", "", str(phone or ""))
+        if not recipient:
+            return self._whatsapp_send_result(0, error_message="El celular no es válido para WhatsApp", delivery_status="failed")
+        media_id = self._upload_whatsapp_pdf(pdf_bytes, pdf_filename) if pdf_bytes else None
+        if not media_id:
+            return self._whatsapp_send_result(0, error_message="No se pudo generar el PDF del presupuesto", delivery_status="failed")
+
+        total_formatted = f"{int(float(total or 0)):,}".replace(",", ".")
+        greeting = f"Hola {customer_name}," if customer_name else "Hola,"
+        caption = (
+            f"{greeting} te enviamos el presupuesto N° {document_number} "
+            f"por ${total_formatted}."
+        )[:1024]
+        try:
+            document_response, document_data = self._graph_send_whatsapp_payload(
+                {
+                    "messaging_product": "whatsapp",
+                    "to": recipient,
+                    "type": "document",
+                    "document": {
+                        "id": media_id,
+                        "filename": pdf_filename,
+                        "caption": caption,
+                    },
+                }
+            )
+        except Exception as send_error:
+            print(f"[WHATSAPP] Error enviando PDF directo {document_number}: {send_error}")
+            return self._whatsapp_send_result(0, error_message="No se pudo enviar el WhatsApp", delivery_status="failed")
+
+        if document_response.status_code != 200 or "messages" not in document_data:
+            meta_error = str((document_data.get("error") or {}).get("message") or "").strip()
+            meta_code = (document_data.get("error") or {}).get("code")
+            error_message = self._friendly_whatsapp_delivery_error(meta_code, meta_error)
+            self._log_whatsapp_error(
+                error_message,
+                sale_id=sale_id,
+                budget_id=budget_id,
+                status_code=document_response.status_code,
+                detail=str(document_data)[:4000],
+                request_body={"sale_id": sale_id, "budget_id": budget_id, "phone": recipient, "fallback": "session_document"},
+            )
+            return self._whatsapp_send_result(
+                document_response.status_code or 0,
+                document_data,
+                error_message=error_message,
+                delivery_status="failed",
+            )
+
+        document_message_id = document_data["messages"][0].get("id")
+        if document_message_id:
+            self._save_message(
+                message_id=document_message_id,
+                recipient_phone=recipient,
+                message_type="document",
+                status="sent",
+                budget_id=budget_id,
+                sale_id=sale_id,
+            )
+            saved_document = self._wait_for_saved_message(document_message_id)
+            if saved_document and saved_document.status == "failed":
+                error_message = self._friendly_whatsapp_delivery_error(
+                    saved_document.error_code,
+                    saved_document.error_message,
+                )
+                return self._whatsapp_send_result(
+                    0,
+                    document_data,
+                    error_message=error_message,
+                    delivery_status="failed",
+                )
+
+        body_text = (
+            f"Presupuesto N° {document_number} por ${total_formatted}.\n"
+            f"Productos: {(self._clean_text_for_whatsapp(products_text) or 'Sin productos')[:700]}\n\n"
+            "¿Aceptas este presupuesto?"
+        )[:1024]
+        try:
+            buttons_response, buttons_data = self._graph_send_whatsapp_payload(
+                {
+                    "messaging_product": "whatsapp",
+                    "to": recipient,
+                    "type": "interactive",
+                    "interactive": {
+                        "type": "button",
+                        "body": {"text": body_text},
+                        "action": {
+                            "buttons": [
+                                {"type": "reply", "reply": {"id": accept_payload[:256], "title": "Aceptar"}},
+                                {"type": "reply", "reply": {"id": reject_payload[:256], "title": "Rechazar"}},
+                            ]
+                        },
+                    },
+                }
+            )
+        except Exception as buttons_error:
+            print(f"[WHATSAPP] PDF directo enviado, pero fallaron los botones {document_number}: {buttons_error}")
+            return self._whatsapp_send_result(200, document_data, delivery_status="sent")
+
+        if buttons_response.status_code == 200 and "messages" in buttons_data:
+            buttons_message_id = buttons_data["messages"][0].get("id")
+            if buttons_message_id:
+                self._save_message(
+                    message_id=buttons_message_id,
+                    recipient_phone=recipient,
+                    message_type="interactive",
+                    status="sent",
+                    budget_id=budget_id,
+                    sale_id=sale_id,
+                )
+        return self._whatsapp_send_result(200, document_data, delivery_status="sent")
+
     def _send_review_quote_template(
         self,
         *,
@@ -2716,6 +2902,7 @@ class WhatsappClass:
         reject_payload: str,
         budget_id: int = None,
         sale_id: int = None,
+        customer_name: str = None,
     ):
         url = "https://graph.facebook.com/v22.0/790586727468909/messages"
         token = os.getenv("META_TOKEN")
@@ -2816,6 +3003,40 @@ class WhatsappClass:
                     budget_id=budget_id,
                     sale_id=sale_id,
                 )
+                saved = self._wait_for_saved_message(message_id)
+                if saved and saved.status == "failed":
+                    error_message = self._friendly_whatsapp_delivery_error(
+                        saved.error_code,
+                        saved.error_message,
+                    )
+                    self._log_whatsapp_error(
+                        error_message,
+                        sale_id=sale_id,
+                        budget_id=budget_id,
+                        detail=f"error_code={saved.error_code} message_id={message_id}",
+                        request_body={"sale_id": sale_id, "budget_id": budget_id, "phone": recipient},
+                    )
+                    if str(saved.error_code or "") == "131049":
+                        print(f"[WHATSAPP] Plantilla bloqueada por Meta para {recipient}; se reintenta como mensaje directo")
+                        return self._send_review_quote_session(
+                            phone=recipient,
+                            document_number=document_number,
+                            total=total,
+                            products_text=products_text,
+                            pdf_bytes=pdf_bytes,
+                            pdf_filename=pdf_filename,
+                            accept_payload=accept_payload,
+                            reject_payload=reject_payload,
+                            budget_id=budget_id,
+                            sale_id=sale_id,
+                            customer_name=customer_name,
+                        )
+                    return self._whatsapp_send_result(
+                        0,
+                        response_data,
+                        error_message=error_message,
+                        delivery_status="failed",
+                    )
             return response
 
         meta_error = ""
@@ -2873,6 +3094,7 @@ class WhatsappClass:
             reject_payload=f"reject_credit_{sale_id}",
             budget_id=document_number if document_number != sale_id else None,
             sale_id=sale_id,
+            customer_name=customer.social_reason,
         )
 
     def resend_credit_quote(self, sale_id: int, phone: str, pdf_bytes: bytes | None = None):
@@ -2916,6 +3138,11 @@ class WhatsappClass:
                 reject_payload=f"reject_credit_{sale_id}",
                 budget_id=document_number if document_number != sale_id else None,
                 sale_id=sale_id,
+                customer_name=(
+                    self.db.query(CustomerModel.social_reason)
+                    .filter(CustomerModel.id == sale.customer_id)
+                    .scalar()
+                ),
             )
         except Exception as resend_error:
             print(f"[WHATSAPP] Error reenviando presupuesto del pedido {sale_id}: {resend_error}")
@@ -2980,7 +3207,19 @@ class WhatsappClass:
         elif message.get("type") == "image":
             self._handle_transfer_proof_image_message(message)
             return
-        elif message.get("type") in ["text", "interactive"]:
+        elif message.get("type") == "interactive":
+            interactive = message.get("interactive") or {}
+            button_id = ""
+            if interactive.get("type") == "button_reply":
+                button_id = ((interactive.get("button_reply") or {}).get("id") or "").strip()
+            if button_id.startswith(("accept_credit_", "reject_credit_", "accept_", "reject_")):
+                forwarded = dict(message)
+                forwarded["type"] = "button"
+                forwarded["button"] = {"payload": button_id}
+                return self.handle_message(forwarded)
+            self._handle_text_flow(message)
+            return
+        elif message.get("type") == "text":
             self._handle_text_flow(message)
             return
         else:
@@ -3176,6 +3415,21 @@ class WhatsappClass:
                     print(f"   ⚠️ Ignorado: Estado '{status_type}' no es más avanzado que '{whatsapp_message.status}' (orden actual: {current_order}, nuevo: {new_order})")
                     # No hacer commit si no hay cambios
                     return
+
+                if status_type == "failed":
+                    self._log_whatsapp_error(
+                        self._friendly_whatsapp_delivery_error(error_code, error_message),
+                        sale_id=getattr(whatsapp_message, "sale_id", None),
+                        budget_id=getattr(whatsapp_message, "budget_id", None),
+                        detail=f"error_code={error_code} message_id={message_id} recipient={recipient}",
+                        request_body={
+                            "message_id": message_id,
+                            "recipient": recipient,
+                            "error_code": error_code,
+                            "error_message": error_message,
+                        },
+                        source="whatsapp.webhook",
+                    )
 
                 try:
                     self.db.commit()
@@ -3596,13 +3850,19 @@ class WhatsappClass:
             )
             
             if existing:
-                # Actualizar si ya existe
-                existing.status = status
+                # No degradar un estado ya confirmado por el webhook.
+                status_order = {"failed": 0, "sent": 1, "delivered": 2, "read": 3}
+                current_order = status_order.get(existing.status, 0)
+                new_order = status_order.get(status, 0)
+                if existing.status != "failed" and (status == "failed" or new_order >= current_order):
+                    existing.status = status
                 existing.updated_date = datetime.now()
                 if budget_id is not None:
                     existing.budget_id = budget_id
                 if sale_id is not None:
                     existing.sale_id = sale_id
+                if template_name and not existing.template_name:
+                    existing.template_name = template_name
                 # Si el estado es "sent" y no tiene sent_date, actualizarlo
                 if status == "sent" and not existing.sent_date:
                     existing.sent_date = datetime.utcnow()

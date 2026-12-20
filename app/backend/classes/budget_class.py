@@ -22,6 +22,16 @@ class BudgetClass:
     def __init__(self, db):
         self.db = db
 
+    def _whatsapp_review_result(self, response):
+        if response is None:
+            return {"status": "error", "message": "No se pudo enviar el WhatsApp"}
+        if getattr(response, "status_code", 0) != 200 or getattr(response, "delivery_status", None) == "failed":
+            return {
+                "status": "error",
+                "message": getattr(response, "error_message", None) or "No se pudo enviar el WhatsApp",
+            }
+        return {"status": "success", "message": "WhatsApp enviado"}
+
     def _get_tax_percent(self) -> float:
         setting = self.db.query(SettingModel).filter(SettingModel.id == 1).first()
         if not setting or setting.tax_value is None:
@@ -381,16 +391,23 @@ class BudgetClass:
             self.db.refresh(new_budget)
 
             # Enviar notificación de WhatsApp para revisar el presupuesto
+            whatsapp_result = {"status": "error", "message": "No se pudo enviar el WhatsApp"}
             try:
-                WhatsappClass(self.db).review_budget(
-                    budget_id=new_budget.id,
-                    total=total
+                whatsapp_result = self._whatsapp_review_result(
+                    WhatsappClass(self.db).review_budget(
+                        budget_id=new_budget.id,
+                        total=total
+                    )
                 )
             except Exception as whatsapp_error:
                 print(f"Error al enviar WhatsApp de review_budget: {str(whatsapp_error)}")
-                # No fallar el proceso si falla el WhatsApp
+                whatsapp_result = {"status": "error", "message": "No se pudo enviar el WhatsApp"}
 
-            return {"status": "success", "budget_id": new_budget.id}
+            return {
+                "status": "success",
+                "budget_id": new_budget.id,
+                "whatsapp": whatsapp_result,
+            }
 
         except Exception as e:
             self.db.rollback()
@@ -477,18 +494,29 @@ class BudgetClass:
             self.db.commit()
             self.db.refresh(budget)
 
+            whatsapp_result = {"status": "error", "message": "No se pudo enviar el WhatsApp"}
             try:
-                WhatsappClass(self.db).review_budget(
-                    budget_id=budget.id,
-                    total=total,
+                whatsapp_result = self._whatsapp_review_result(
+                    WhatsappClass(self.db).review_budget(
+                        budget_id=budget.id,
+                        total=total,
+                    )
                 )
             except Exception as whatsapp_error:
                 print(f"Error al enviar WhatsApp de review_budget (update): {str(whatsapp_error)}")
 
+            message = "Presupuesto actualizado y WhatsApp reenviado"
+            if whatsapp_result.get("status") != "success":
+                message = (
+                    "Presupuesto actualizado, pero el WhatsApp no se entregó. "
+                    + (whatsapp_result.get("message") or "")
+                ).strip()
+
             return {
                 "status": "success",
                 "budget_id": budget.id,
-                "message": "Presupuesto actualizado y WhatsApp reenviado",
+                "message": message,
+                "whatsapp": whatsapp_result,
             }
 
         except Exception as e:
