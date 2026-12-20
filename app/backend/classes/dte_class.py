@@ -650,6 +650,27 @@ class DteClass:
             },
         )
 
+    def get_sale_pdf_bytes(self, sale: SaleModel):
+        """Devuelve el PDF del DTE si el SII ya lo dejó en EPR."""
+        if not sale or not sale.folio:
+            return None, "Este pedido aún no tiene boleta o factura emitida"
+        try:
+            token = self._get_simplefactura_token()
+            self._assert_sii_epr(sale, token)
+            folio = int(sale.folio)
+            dte_type_code = self._sii_dte_type_code(sale.dte_type_id)
+            response = self._simplefactura.fetch_pdf(token, folio, dte_type_code)
+        except HTTPException as pdf_error:
+            detail = pdf_error.detail if isinstance(pdf_error.detail, str) else "No se pudo obtener el PDF del documento."
+            return None, detail
+        except Exception as pdf_error:
+            print(f"[DTE_PDF] sale {getattr(sale, 'id', None)}: {pdf_error}")
+            return None, "No se pudo obtener el PDF de la boleta o factura."
+        if response.status_code != 200 or not response.content or response.content[:4] != b"%PDF":
+            return None, "SimpleFactura no devolvió un PDF válido."
+        filename = f"{self._document_label(sale.dte_type_id)}_{folio}.pdf"
+        return response.content, filename
+
     def download_by_sale(self, sale_id: int, session_user=None):
         sale = self.db.query(SaleModel).filter(SaleModel.id == sale_id).first()
         if not sale:

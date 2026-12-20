@@ -865,3 +865,8 @@ class CreditNoteConfirmRequest(BaseModel):
 class CreditSaleResendRequest(BaseModel):
     phone: Optional[str] = None
     email: Optional[str] = None
+
+
+class DteResendRequest(BaseModel):
+    phone: Optional[str] = None
+    email: Optional[str] = None

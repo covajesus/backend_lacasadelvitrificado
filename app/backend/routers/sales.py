@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Depends, Query
 from app.backend.db.database import get_db
 from sqlalchemy.orm import Session
-from app.backend.schemas import UserLogin, StoreSale, SaleList, SalesReportFilter, CreditSaleResendRequest
+from app.backend.schemas import UserLogin, StoreSale, SaleList, SalesReportFilter, CreditSaleResendRequest, DteResendRequest
 from app.backend.classes.sale_class import SaleClass
 from app.backend.auth.auth_user import get_current_active_user
 from app.backend.classes.file_class import FileClass
@@ -519,6 +519,23 @@ def resend_credit_sale(
         raise HTTPException(status_code=400, detail="No se pudo reenviar el presupuesto. Inténtalo de nuevo.")
     if data.get("status") == "error":
         raise HTTPException(status_code=400, detail=data.get("message") or "No se pudo reenviar el presupuesto")
+    return {"message": data}
+
+
+@sales.post("/resend_dte/{sale_id}")
+def resend_sale_dte(
+    sale_id: int,
+    payload: DteResendRequest,
+    session_user: UserLogin = Depends(get_current_active_user),
+    db: Session = Depends(get_db),
+):
+    try:
+        data = SaleClass(db).resend_dte(sale_id, payload.phone, payload.email)
+    except Exception as resend_error:
+        print(f"[RESEND_DTE] sale {sale_id}: {resend_error}")
+        raise HTTPException(status_code=400, detail="No se pudo reenviar la boleta o factura. Inténtalo de nuevo.")
+    if data.get("status") == "error":
+        raise HTTPException(status_code=400, detail=data.get("message") or "No se pudo reenviar la boleta o factura")
     return {"message": data}
 
 

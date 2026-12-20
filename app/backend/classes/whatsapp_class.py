@@ -2381,7 +2381,7 @@ class WhatsappClass:
         token = os.getenv('META_TOKEN')
 
         # Formatear el número de teléfono
-        customer_phone_formatted = self._clean_phone_number(customer_phone)
+        customer_phone_formatted = self._whatsapp_recipient(customer_phone) or self._clean_phone_number(customer_phone)
 
         payload = {
             "messaging_product": "whatsapp",
@@ -2438,7 +2438,46 @@ class WhatsappClass:
                     status="sent",
                     sale_id=sale_id
                 )
+        elif response.status_code != 200:
+            meta_error = ""
+            if isinstance(response_data, dict):
+                meta_error = str((response_data.get("error") or {}).get("message") or "").strip()
+            response.error_message = meta_error or "No se pudo enviar el WhatsApp"
         
+        return response
+
+    def resend_dte(self, sale, phone: str):
+        """Reenvía la boleta o factura por la plantilla de WhatsApp y confirma la entrega."""
+        dte_type = (
+            "Boleta Electrónica"
+            if getattr(sale, "dte_type_id", None) in (1, 39)
+            else "Factura Electrónica"
+        )
+        date_formatted = sale.added_date.strftime("%d-%m-%Y") if getattr(sale, "added_date", None) else ""
+        response = self.send_dte(
+            customer_phone=phone,
+            dte_type=dte_type,
+            folio=sale.folio,
+            date=date_formatted,
+            amount=int(sale.total or 0),
+            dynamic_value=sale.folio,
+            sale_id=sale.id,
+        )
+        if response is None or getattr(response, "status_code", 0) != 200:
+            return response
+        try:
+            response_data = response.json() if hasattr(response, "json") else {}
+        except Exception:
+            response_data = {}
+        message_id = ((response_data.get("messages") or [{}])[0] or {}).get("id")
+        saved = self._wait_for_saved_message(message_id) if message_id else None
+        if saved and saved.status == "failed":
+            response.status_code = 0
+            response.delivery_status = "failed"
+            response.error_message = self._friendly_whatsapp_delivery_error(
+                saved.error_code,
+                saved.error_message,
+            )
         return response
 
     def send_new_order_alert(self, customer_name): 

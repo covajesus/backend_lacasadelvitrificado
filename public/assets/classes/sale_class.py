@@ -1963,6 +1963,130 @@ class SaleClass:
                 pass
             return {"status": "error", "message": "No se pudo reenviar el presupuesto. Inténtalo de nuevo."}
 
+    def resend_dte(self, sale_id: int, phone: str = None, email: str = None):
+        """Reenvía la boleta o factura de un pedido en proceso o entregado."""
+        sale = self.db.query(SaleModel).filter(SaleModel.id == sale_id).first()
+        if not sale:
+            return {"status": "error", "message": "Pedido no encontrado"}
+        if int(sale.status_id or 0) not in (SaleStatus.IN_PROCESS, SaleStatus.DELIVERED):
+            return {"status": "error", "message": "Solo se puede reenviar la boleta o factura de pedidos en proceso o entregados"}
+        if not self._sale_has_folio(sale):
+            return {"status": "error", "message": "Este pedido aún no tiene boleta o factura emitida"}
+        if (sale.sii_status or "").upper() == "REJECTED":
+            return {"status": "error", "message": "La boleta o factura fue rechazada por el SII"}
+
+        phone_value = (phone or "").strip()
+        email_value = (email or "").strip()
+        if phone_value in ("+569", "569", "+56"):
+            phone_value = ""
+        if not phone_value and not email_value:
+            return {"status": "error", "message": "Debe indicar un celular o un correo"}
+        if phone_value:
+            phone_digits = re.sub(r"\D", "", phone_value)
+            if phone_digits.startswith("9") and len(phone_digits) == 9:
+                phone_digits = "56" + phone_digits
+            if not re.fullmatch(r"569\d{8}", phone_digits):
+                return {"status": "error", "message": "El celular debe tener el formato +569 y 8 dígitos"}
+            phone_value = phone_digits
+        if email_value and not re.fullmatch(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", email_value):
+            return {"status": "error", "message": "El correo no es válido"}
+
+        from app.backend.classes.dte_class import DteClass
+        from app.backend.classes.template_class import TemplateClass
+        from app.backend.classes.email_class import EmailClass
+
+        try:
+            customer = (
+                self.db.query(CustomerModel)
+                .filter(CustomerModel.id == sale.customer_id)
+                .first()
+            )
+            customer_name = (customer.social_reason if customer else None) or "Cliente"
+            is_boleta = sale.dte_type_id in (1, 39)
+            document_label = "Boleta electrónica" if is_boleta else "Factura electrónica"
+            short_label = "boleta" if is_boleta else "factura"
+            results = {"whatsapp": None, "email": None}
+            errors = []
+
+            if phone_value:
+                wa_response = WhatsappClass(self.db).resend_dte(sale, phone_value)
+                if wa_response is not None and getattr(wa_response, "status_code", 0) == 200:
+                    wa_result = {"status": "success", "message": "WhatsApp enviado"}
+                else:
+                    wa_result = {
+                        "status": "error",
+                        "message": getattr(wa_response, "error_message", None) or "No se pudo enviar el WhatsApp",
+                    }
+                results["whatsapp"] = wa_result
+                if wa_result.get("status") != "success":
+                    errors.append(wa_result.get("message") or "Error al enviar WhatsApp")
+
+            if email_value:
+                pdf_bytes, pdf_info = DteClass(self.db).get_sale_pdf_bytes(sale)
+                if not pdf_bytes:
+                    results["email"] = {"status": "error", "message": pdf_info or "No se pudo obtener el PDF del documento"}
+                    errors.append(results["email"]["message"])
+                else:
+                    template = TemplateClass(self.db)
+                    body_html = template.render_dte_email_html(
+                        customer_name=customer_name,
+                        document_label=document_label,
+                        folio=sale.folio,
+                        total=sale.total or 0,
+                        pdf_filename=pdf_info,
+                    )
+                    email_client = EmailClass(
+                        "bergerseidle@vitrificadoschile.com",
+                        "La Casa del Vitrificado",
+                        "bhva zicx wfub duxg",
+                    )
+                    email_result = email_client.send_email(
+                        receiver_email=email_value,
+                        subject=f"{document_label} N° {sale.folio} — La Casa del Vitrificado",
+                        message=body_html,
+                        pdf_bytes=pdf_bytes,
+                        pdf_filename=pdf_info,
+                        inline_logo_bytes=template.quote_logo_bytes(),
+                    )
+                    if "correctamente" in (email_result or "").lower():
+                        results["email"] = {"status": "success", "message": "Correo enviado"}
+                    else:
+                        results["email"] = {"status": "error", "message": email_result or "Error al enviar el correo"}
+                        errors.append(results["email"]["message"])
+
+            if errors and not (
+                (results["whatsapp"] and results["whatsapp"].get("status") == "success")
+                or (results["email"] and results["email"].get("status") == "success")
+            ):
+                return {"status": "error", "message": " ".join(errors), "results": results}
+
+            sent = []
+            if results["whatsapp"] and results["whatsapp"].get("status") == "success":
+                sent.append("WhatsApp")
+            if results["email"] and results["email"].get("status") == "success":
+                sent.append("correo")
+            message = f"{document_label} reenviada por {' y '.join(sent)}."
+            if errors:
+                message += " " + " ".join(errors)
+            return {"status": "success", "message": message, "results": results, "document": short_label}
+        except Exception as resend_error:
+            print(f"[RESEND_DTE] sale {sale_id}: {resend_error}")
+            try:
+                from app.backend.classes.error_log_class import ErrorLogClass
+
+                ErrorLogClass.log(
+                    message=str(resend_error) or "No se pudo reenviar la boleta o factura",
+                    level="error",
+                    source="sales.resend_dte",
+                    method="POST",
+                    path=f"/sales/resend_dte/{sale_id}",
+                    detail=f"sale_id={sale_id}",
+                    exc=resend_error,
+                )
+            except Exception:
+                pass
+            return {"status": "error", "message": "No se pudo reenviar la boleta o factura. Inténtalo de nuevo."}
+
     def get_top_customers(self, limit=10):
         """
         Obtiene los clientes que más han comprado, ordenados de mayor a menor.
