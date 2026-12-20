@@ -2087,6 +2087,65 @@ class SaleClass:
                 pass
             return {"status": "error", "message": "No se pudo reenviar la boleta o factura. Inténtalo de nuevo."}
 
+    def _normalize_report_datetime(self, value, end_of_day=False):
+        if value is None or value == "":
+            return None
+        if isinstance(value, str):
+            value = datetime.strptime(value.strip()[:10], "%Y-%m-%d")
+        if end_of_day and isinstance(value, datetime):
+            return value.replace(hour=23, minute=59, second=59)
+        return value
+
+    def _report_sales_query(self, desde=None, hasta=None, status_id=None, customer=None, product=None):
+        query = self.db.query(SaleModel)
+        desde_dt = self._normalize_report_datetime(desde)
+        hasta_dt = self._normalize_report_datetime(hasta, end_of_day=True)
+
+        if desde_dt:
+            query = query.filter(SaleModel.added_date >= desde_dt)
+        if hasta_dt:
+            query = query.filter(SaleModel.added_date <= hasta_dt)
+        if status_id not in (None, "", 0):
+            query = query.filter(SaleModel.status_id == int(status_id))
+
+        customer_term = (customer or "").strip()
+        if customer_term:
+            like = f"%{customer_term}%"
+            query = query.join(CustomerModel, CustomerModel.id == SaleModel.customer_id).filter(
+                or_(
+                    CustomerModel.social_reason.ilike(like),
+                    CustomerModel.identification_number.ilike(like),
+                )
+            )
+
+        product_term = (product or "").strip()
+        if product_term:
+            like = f"%{product_term}%"
+            query = (
+                query.join(SaleProductModel, SaleProductModel.sale_id == SaleModel.id)
+                .join(ProductModel, ProductModel.id == SaleProductModel.product_id)
+                .filter(
+                    or_(
+                        ProductModel.product.ilike(like),
+                        ProductModel.code.ilike(like),
+                    )
+                )
+                .distinct()
+            )
+
+        return query
+
+    def _report_period_payload(self, desde=None, hasta=None):
+        desde_dt = self._normalize_report_datetime(desde)
+        hasta_dt = self._normalize_report_datetime(hasta)
+        return {
+            "date_from": desde_dt.strftime("%Y-%m-%d") if desde_dt else None,
+            "date_to": hasta_dt.strftime("%Y-%m-%d") if hasta_dt else None,
+        }
+
+    def _empty_report_totals(self):
+        return {"subtotal": 0, "tax": 0, "total": 0}
+
     def get_top_customers(self, limit=10):
         """
         Obtiene los clientes que más han comprado, ordenados de mayor a menor.
@@ -2141,57 +2200,25 @@ class SaleClass:
             print(f"[ERROR] Traceback: {traceback.format_exc()}")
             return []
 
-    def get_sales_report(self, desde=None, hasta=None):
-        """
-        Genera un informe de ventas con:
-        - Total vendido por producto (cantidad y monto)
-        - Total general (subtotal, tax, total)
-        
-        Args:
-            desde: Fecha de inicio (datetime o string en formato YYYY-MM-DD)
-            hasta: Fecha de fin (datetime o string en formato YYYY-MM-DD)
-        
-        Returns:
-            Diccionario con productos, totales y resumen
-        """
+    def get_sales_report(self, desde=None, hasta=None, status_id=None, customer=None, product=None):
+        """Product sales report with optional date, status, customer and product filters."""
         try:
-            # Construir query base para ventas
-            sales_query = self.db.query(SaleModel)
-            
-            # Aplicar filtros de fecha si se proporcionan
-            if desde:
-                if isinstance(desde, str):
-                    desde = datetime.strptime(desde, "%Y-%m-%d")
-                sales_query = sales_query.filter(SaleModel.added_date >= desde)
-            
-            if hasta:
-                if isinstance(hasta, str):
-                    hasta = datetime.strptime(hasta, "%Y-%m-%d")
-                    # Incluir todo el día hasta las 23:59:59
-                    hasta = hasta.replace(hour=23, minute=59, second=59)
-                sales_query = sales_query.filter(SaleModel.added_date <= hasta)
-            
-            # Obtener IDs de ventas filtradas
+            sales_query = self._report_sales_query(desde, hasta, status_id, customer, product)
             sale_ids = [sale.id for sale in sales_query.all()]
-            
+            period = self._report_period_payload(desde, hasta)
+
             if not sale_ids:
                 return {
                     "status": "success",
                     "products": [],
-                    "totals": {
-                        "subtotal": 0,
-                        "tax": 0,
-                        "total": 0
-                    },
+                    "totals": self._empty_report_totals(),
                     "summary": {
                         "total_sales": 0,
-                        "date_from": desde.strftime("%Y-%m-%d") if desde else None,
-                        "date_to": hasta.strftime("%Y-%m-%d") if hasta else None
+                        **period,
                     }
                 }
-            
-            # Agrupar productos por producto_id y calcular totales
-            products_report = (
+
+            products_query = (
                 self.db.query(
                     SaleProductModel.product_id,
                     ProductModel.product.label("product_name"),
@@ -2204,6 +2231,20 @@ class SaleClass:
                 .join(ProductModel, ProductModel.id == SaleProductModel.product_id)
                 .join(UnitMeasureModel, UnitMeasureModel.id == ProductModel.unit_measure_id, isouter=True)
                 .filter(SaleProductModel.sale_id.in_(sale_ids))
+            )
+
+            product_term = (product or "").strip()
+            if product_term:
+                like = f"%{product_term}%"
+                products_query = products_query.filter(
+                    or_(
+                        ProductModel.product.ilike(like),
+                        ProductModel.code.ilike(like),
+                    )
+                )
+
+            products_report = (
+                products_query
                 .group_by(
                     SaleProductModel.product_id,
                     ProductModel.product,
@@ -2214,70 +2255,58 @@ class SaleClass:
                 .order_by(func.sum(SaleProductModel.quantity * SaleProductModel.price).desc())
                 .all()
             )
-            
-            # Calcular totales generales de las ventas
-            totals_query = (
+
+            totals_result = (
                 self.db.query(
                     func.sum(SaleModel.subtotal).label("total_subtotal"),
                     func.sum(SaleModel.tax).label("total_tax"),
                     func.sum(SaleModel.total).label("total_total")
                 )
                 .filter(SaleModel.id.in_(sale_ids))
+                .first()
             )
-            
-            totals_result = totals_query.first()
-            
-            # Contar total de ventas
-            total_sales = len(sale_ids)
-            
-            # Formatear productos con información de unidad de medida y cantidad por paquete
+
             products_data = []
-            for product in products_report:
-                # Obtener quantity_per_package del UnitFeatureModel
+            for product_row in products_report:
                 unit_feature = (
                     self.db.query(UnitFeatureModel)
-                    .filter(UnitFeatureModel.product_id == product.product_id)
+                    .filter(UnitFeatureModel.product_id == product_row.product_id)
                     .first()
                 )
-                
-                quantity_per_package = 1  # Default si no existe
+
+                quantity_per_package = 1
                 if unit_feature and unit_feature.quantity_per_package:
                     quantity_per_package = unit_feature.quantity_per_package
-                
-                # Calcular cantidad real (paquetes * cantidad por paquete)
-                total_quantity_packages = int(product.total_quantity)
+
+                total_quantity_packages = int(product_row.total_quantity)
                 total_quantity_real = total_quantity_packages * quantity_per_package
-                
+
                 products_data.append({
-                    "product_id": product.product_id,
-                    "product_name": product.product_name,
-                    "product_code": product.product_code,
-                    "unit_measure_id": product.unit_measure_id,
-                    "unit_measure_name": product.unit_measure_name or "N/A",
+                    "product_id": product_row.product_id,
+                    "product_name": product_row.product_name,
+                    "product_code": product_row.product_code,
+                    "unit_measure_id": product_row.unit_measure_id,
+                    "unit_measure_name": product_row.unit_measure_name or "N/A",
                     "quantity_per_package": quantity_per_package,
                     "total_quantity_packages": total_quantity_packages,
                     "total_quantity_real": total_quantity_real,
-                    "total_amount": float(product.total_amount) if product.total_amount else 0
+                    "total_amount": float(product_row.total_amount) if product_row.total_amount else 0
                 })
-            
-            # Preparar respuesta
-            result = {
+
+            return {
                 "status": "success",
                 "products": products_data,
                 "totals": {
-                    "subtotal": float(totals_result.total_subtotal) if totals_result.total_subtotal else 0,
-                    "tax": float(totals_result.total_tax) if totals_result.total_tax else 0,
-                    "total": float(totals_result.total_total) if totals_result.total_total else 0
+                    "subtotal": float(totals_result.total_subtotal) if totals_result and totals_result.total_subtotal else 0,
+                    "tax": float(totals_result.total_tax) if totals_result and totals_result.total_tax else 0,
+                    "total": float(totals_result.total_total) if totals_result and totals_result.total_total else 0
                 },
                 "summary": {
-                    "total_sales": total_sales,
-                    "date_from": desde.strftime("%Y-%m-%d") if desde else None,
-                    "date_to": hasta.strftime("%Y-%m-%d") if hasta else None
+                    "total_sales": len(sale_ids),
+                    **period,
                 }
             }
-            
-            return result
-            
+
         except Exception as e:
             print(f"[ERROR] Error al generar informe de ventas: {str(e)}")
             import traceback
@@ -2286,16 +2315,236 @@ class SaleClass:
                 "status": "error",
                 "message": str(e),
                 "products": [],
-                "totals": {
-                    "subtotal": 0,
-                    "tax": 0,
-                    "total": 0
-                },
+                "totals": self._empty_report_totals(),
                 "summary": {
                     "total_sales": 0,
                     "date_from": None,
                     "date_to": None
                 }
+            }
+
+    def get_sales_list_report(self, desde=None, hasta=None, status_id=None, customer=None, product=None):
+        """Sales listing report with totals and optional filters."""
+        try:
+            sale_ids = [sale.id for sale in self._report_sales_query(desde, hasta, status_id, customer, product).all()]
+            period = self._report_period_payload(desde, hasta)
+
+            if not sale_ids:
+                return {
+                    "status": "success",
+                    "sales": [],
+                    "totals": self._empty_report_totals(),
+                    "summary": {"total_sales": 0, **period},
+                }
+
+            rows = (
+                self.db.query(SaleModel, CustomerModel)
+                .outerjoin(CustomerModel, CustomerModel.id == SaleModel.customer_id)
+                .filter(SaleModel.id.in_(sale_ids))
+                .order_by(SaleModel.added_date.desc(), SaleModel.id.desc())
+                .all()
+            )
+
+            sales_data = []
+            subtotal = 0
+            tax = 0
+            total = 0
+            for sale, customer_row in rows:
+                sale_subtotal = float(sale.subtotal or 0)
+                sale_tax = float(sale.tax or 0)
+                sale_total = float(sale.total or 0)
+                subtotal += sale_subtotal
+                tax += sale_tax
+                total += sale_total
+                sales_data.append({
+                    "sale_id": sale.id,
+                    "added_date": sale.added_date.strftime("%Y-%m-%d %H:%M:%S") if sale.added_date else None,
+                    "customer_id": sale.customer_id,
+                    "social_reason": customer_row.social_reason if customer_row else None,
+                    "identification_number": customer_row.identification_number if customer_row else None,
+                    "status_id": sale.status_id,
+                    "dte_type_id": sale.dte_type_id,
+                    "folio": sale.folio or 0,
+                    "subtotal": sale_subtotal,
+                    "tax": sale_tax,
+                    "total": sale_total,
+                })
+
+            return {
+                "status": "success",
+                "sales": sales_data,
+                "totals": {"subtotal": subtotal, "tax": tax, "total": total},
+                "summary": {"total_sales": len(sales_data), **period},
+            }
+        except Exception as e:
+            print(f"[ERROR] Error al generar informe de listado de ventas: {str(e)}")
+            return {
+                "status": "error",
+                "message": str(e),
+                "sales": [],
+                "totals": self._empty_report_totals(),
+                "summary": {"total_sales": 0, "date_from": None, "date_to": None},
+            }
+
+    def get_customers_sales_report(self, desde=None, hasta=None, status_id=None, customer=None, product=None):
+        """Customer sales report with purchase counts, amounts and optional filters."""
+        try:
+            sale_ids = [sale.id for sale in self._report_sales_query(desde, hasta, status_id, customer, product).all()]
+            period = self._report_period_payload(desde, hasta)
+
+            if not sale_ids:
+                return {
+                    "status": "success",
+                    "customers": [],
+                    "totals": self._empty_report_totals(),
+                    "summary": {"total_sales": 0, "total_customers": 0, **period},
+                }
+
+            rows = (
+                self.db.query(
+                    CustomerModel.id,
+                    CustomerModel.social_reason,
+                    CustomerModel.identification_number,
+                    CustomerModel.phone,
+                    CustomerModel.email,
+                    func.count(SaleModel.id).label("total_purchases"),
+                    func.sum(SaleModel.subtotal).label("total_subtotal"),
+                    func.sum(SaleModel.tax).label("total_tax"),
+                    func.sum(SaleModel.total).label("total_amount"),
+                    func.max(SaleModel.added_date).label("last_purchase"),
+                )
+                .join(SaleModel, CustomerModel.id == SaleModel.customer_id)
+                .filter(SaleModel.id.in_(sale_ids))
+                .group_by(
+                    CustomerModel.id,
+                    CustomerModel.social_reason,
+                    CustomerModel.identification_number,
+                    CustomerModel.phone,
+                    CustomerModel.email,
+                )
+                .order_by(func.sum(SaleModel.total).desc())
+                .all()
+            )
+
+            customers_data = []
+            subtotal = 0
+            tax = 0
+            total = 0
+            total_sales = 0
+            for row in rows:
+                row_subtotal = float(row.total_subtotal or 0)
+                row_tax = float(row.total_tax or 0)
+                row_total = float(row.total_amount or 0)
+                purchases = int(row.total_purchases or 0)
+                subtotal += row_subtotal
+                tax += row_tax
+                total += row_total
+                total_sales += purchases
+                customers_data.append({
+                    "customer_id": row.id,
+                    "social_reason": row.social_reason,
+                    "identification_number": row.identification_number,
+                    "phone": row.phone,
+                    "email": row.email,
+                    "total_purchases": purchases,
+                    "subtotal": row_subtotal,
+                    "tax": row_tax,
+                    "total": row_total,
+                    "average_ticket": round(row_total / purchases, 2) if purchases else 0,
+                    "last_purchase": row.last_purchase.strftime("%Y-%m-%d") if row.last_purchase else None,
+                })
+
+            return {
+                "status": "success",
+                "customers": customers_data,
+                "totals": {"subtotal": subtotal, "tax": tax, "total": total},
+                "summary": {
+                    "total_sales": total_sales,
+                    "total_customers": len(customers_data),
+                    **period,
+                },
+            }
+        except Exception as e:
+            print(f"[ERROR] Error al generar informe de clientes: {str(e)}")
+            return {
+                "status": "error",
+                "message": str(e),
+                "customers": [],
+                "totals": self._empty_report_totals(),
+                "summary": {"total_sales": 0, "total_customers": 0, "date_from": None, "date_to": None},
+            }
+
+    def get_sales_time_report(self, desde=None, hasta=None, status_id=None, customer=None, product=None, group_by="day"):
+        """Sales grouped by day, month or year."""
+        try:
+            grouping = (group_by or "day").strip().lower()
+            if grouping not in ("day", "month", "year"):
+                grouping = "day"
+
+            sales = (
+                self._report_sales_query(desde, hasta, status_id, customer, product)
+                .order_by(SaleModel.added_date.asc())
+                .all()
+            )
+            period = self._report_period_payload(desde, hasta)
+
+            grouped = {}
+            for sale in sales:
+                if not sale.added_date:
+                    continue
+                if grouping == "year":
+                    key = sale.added_date.strftime("%Y")
+                    label = key
+                elif grouping == "month":
+                    key = sale.added_date.strftime("%Y-%m")
+                    label = sale.added_date.strftime("%m-%Y")
+                else:
+                    key = sale.added_date.strftime("%Y-%m-%d")
+                    label = sale.added_date.strftime("%d-%m-%Y")
+
+                bucket = grouped.setdefault(key, {
+                    "period": key,
+                    "label": label,
+                    "total_sales": 0,
+                    "subtotal": 0,
+                    "tax": 0,
+                    "total": 0,
+                })
+                bucket["total_sales"] += 1
+                bucket["subtotal"] += float(sale.subtotal or 0)
+                bucket["tax"] += float(sale.tax or 0)
+                bucket["total"] += float(sale.total or 0)
+
+            periods = []
+            subtotal = 0
+            tax = 0
+            total = 0
+            total_sales = 0
+            for key in sorted(grouped.keys()):
+                bucket = grouped[key]
+                bucket["average_ticket"] = round(bucket["total"] / bucket["total_sales"], 2) if bucket["total_sales"] else 0
+                periods.append(bucket)
+                subtotal += bucket["subtotal"]
+                tax += bucket["tax"]
+                total += bucket["total"]
+                total_sales += bucket["total_sales"]
+
+            return {
+                "status": "success",
+                "periods": periods,
+                "group_by": grouping,
+                "totals": {"subtotal": subtotal, "tax": tax, "total": total},
+                "summary": {"total_sales": total_sales, **period},
+            }
+        except Exception as e:
+            print(f"[ERROR] Error al generar informe por tiempo de venta: {str(e)}")
+            return {
+                "status": "error",
+                "message": str(e),
+                "periods": [],
+                "group_by": group_by or "day",
+                "totals": self._empty_report_totals(),
+                "summary": {"total_sales": 0, "date_from": None, "date_to": None},
             }
 
     def last_sales_product_snapshot_for_product(self, product_id: int):

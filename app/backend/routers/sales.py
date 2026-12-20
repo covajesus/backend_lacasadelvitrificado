@@ -19,6 +19,46 @@ sales = APIRouter(
     tags=["Sales"]
 )
 
+
+def _validate_report_dates(desde: Optional[str], hasta: Optional[str]):
+    desde_date = None
+    hasta_date = None
+
+    if desde:
+        try:
+            desde_date = datetime.strptime(desde, "%Y-%m-%d")
+        except ValueError:
+            raise HTTPException(
+                status_code=400,
+                detail="Formato de fecha 'desde' inválido. Use YYYY-MM-DD"
+            )
+
+    if hasta:
+        try:
+            hasta_date = datetime.strptime(hasta, "%Y-%m-%d")
+        except ValueError:
+            raise HTTPException(
+                status_code=400,
+                detail="Formato de fecha 'hasta' inválido. Use YYYY-MM-DD"
+            )
+
+    if desde_date and hasta_date and desde_date > hasta_date:
+        raise HTTPException(
+            status_code=400,
+            detail="La fecha 'desde' debe ser anterior o igual a la fecha 'hasta'"
+        )
+
+    return desde_date, hasta_date
+
+
+def _report_response(report):
+    if report.get("status") == "error":
+        raise HTTPException(status_code=500, detail=report.get("message", "Error al generar informe"))
+    return {
+        "status": "success",
+        "message": report
+    }
+
 @sales.post("/")
 def index(sale_inputs: SaleList, session_user: UserLogin = Depends(get_current_active_user), db: Session = Depends(get_db)):
     data = SaleClass(db).get_all(
@@ -560,57 +600,23 @@ def delete_sale(
 def sales_report(
     desde: Optional[str] = Query(None, description="Fecha de inicio (YYYY-MM-DD)"),
     hasta: Optional[str] = Query(None, description="Fecha de fin (YYYY-MM-DD)"),
+    status_id: Optional[int] = Query(None, description="Estado de la venta"),
+    customer: Optional[str] = Query(None, description="Razón social o RUT"),
+    product: Optional[str] = Query(None, description="Nombre o código de producto"),
     session_user: UserLogin = Depends(get_current_active_user),
     db: Session = Depends(get_db)
 ):
-    """
-    Genera un informe de ventas con:
-    - Total vendido por producto (cantidad y monto)
-    - Total general (subtotal, tax/IVA, total)
-    
-    Si no se proporcionan fechas, devuelve todas las ventas.
-    """
+    """Informe de ventas por producto."""
     try:
-        # Convertir strings a datetime si se proporcionan
-        desde_date = None
-        hasta_date = None
-        
-        if desde:
-            try:
-                desde_date = datetime.strptime(desde, "%Y-%m-%d")
-            except ValueError:
-                raise HTTPException(
-                    status_code=400,
-                    detail="Formato de fecha 'desde' inválido. Use YYYY-MM-DD"
-                )
-        
-        if hasta:
-            try:
-                hasta_date = datetime.strptime(hasta, "%Y-%m-%d")
-            except ValueError:
-                raise HTTPException(
-                    status_code=400,
-                    detail="Formato de fecha 'hasta' inválido. Use YYYY-MM-DD"
-                )
-        
-        # Validar que 'desde' sea anterior a 'hasta'
-        if desde_date and hasta_date and desde_date > hasta_date:
-            raise HTTPException(
-                status_code=400,
-                detail="La fecha 'desde' debe ser anterior o igual a la fecha 'hasta'"
-            )
-        
-        # Generar informe
-        report = SaleClass(db).get_sales_report(desde=desde_date, hasta=hasta_date)
-        
-        if report.get("status") == "error":
-            raise HTTPException(status_code=500, detail=report.get("message", "Error al generar informe"))
-        
-        return {
-            "status": "success",
-            "message": report
-        }
-        
+        desde_date, hasta_date = _validate_report_dates(desde, hasta)
+        report = SaleClass(db).get_sales_report(
+            desde=desde_date,
+            hasta=hasta_date,
+            status_id=status_id,
+            customer=customer,
+            product=product,
+        )
+        return _report_response(report)
     except HTTPException:
         raise
     except Exception as e:
@@ -619,6 +625,116 @@ def sales_report(
             status_code=500,
             detail=f"Error al generar el informe de ventas: {str(e)}"
         )
+
+
+@sales.get("/reports/sales")
+def sales_list_report(
+    desde: Optional[str] = Query(None),
+    hasta: Optional[str] = Query(None),
+    status_id: Optional[int] = Query(None),
+    customer: Optional[str] = Query(None),
+    product: Optional[str] = Query(None),
+    session_user: UserLogin = Depends(get_current_active_user),
+    db: Session = Depends(get_db),
+):
+    try:
+        desde_date, hasta_date = _validate_report_dates(desde, hasta)
+        report = SaleClass(db).get_sales_list_report(
+            desde=desde_date,
+            hasta=hasta_date,
+            status_id=status_id,
+            customer=customer,
+            product=product,
+        )
+        return _report_response(report)
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"❌ Error en sales_list_report: {str(e)}")
+        raise HTTPException(status_code=500, detail="Error al generar el informe de ventas")
+
+
+@sales.get("/reports/products")
+def sales_products_report(
+    desde: Optional[str] = Query(None),
+    hasta: Optional[str] = Query(None),
+    status_id: Optional[int] = Query(None),
+    customer: Optional[str] = Query(None),
+    product: Optional[str] = Query(None),
+    session_user: UserLogin = Depends(get_current_active_user),
+    db: Session = Depends(get_db),
+):
+    try:
+        desde_date, hasta_date = _validate_report_dates(desde, hasta)
+        report = SaleClass(db).get_sales_report(
+            desde=desde_date,
+            hasta=hasta_date,
+            status_id=status_id,
+            customer=customer,
+            product=product,
+        )
+        return _report_response(report)
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"❌ Error en sales_products_report: {str(e)}")
+        raise HTTPException(status_code=500, detail="Error al generar el informe por producto")
+
+
+@sales.get("/reports/customers")
+def sales_customers_report(
+    desde: Optional[str] = Query(None),
+    hasta: Optional[str] = Query(None),
+    status_id: Optional[int] = Query(None),
+    customer: Optional[str] = Query(None),
+    product: Optional[str] = Query(None),
+    session_user: UserLogin = Depends(get_current_active_user),
+    db: Session = Depends(get_db),
+):
+    try:
+        desde_date, hasta_date = _validate_report_dates(desde, hasta)
+        report = SaleClass(db).get_customers_sales_report(
+            desde=desde_date,
+            hasta=hasta_date,
+            status_id=status_id,
+            customer=customer,
+            product=product,
+        )
+        return _report_response(report)
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"❌ Error en sales_customers_report: {str(e)}")
+        raise HTTPException(status_code=500, detail="Error al generar el informe de clientes")
+
+
+@sales.get("/reports/time")
+def sales_time_report(
+    desde: Optional[str] = Query(None),
+    hasta: Optional[str] = Query(None),
+    status_id: Optional[int] = Query(None),
+    customer: Optional[str] = Query(None),
+    product: Optional[str] = Query(None),
+    group_by: Optional[str] = Query("day"),
+    session_user: UserLogin = Depends(get_current_active_user),
+    db: Session = Depends(get_db),
+):
+    try:
+        desde_date, hasta_date = _validate_report_dates(desde, hasta)
+        report = SaleClass(db).get_sales_time_report(
+            desde=desde_date,
+            hasta=hasta_date,
+            status_id=status_id,
+            customer=customer,
+            product=product,
+            group_by=group_by,
+        )
+        return _report_response(report)
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"❌ Error en sales_time_report: {str(e)}")
+        raise HTTPException(status_code=500, detail="Error al generar el informe de tiempo de venta")
 
 
 @sales.get("/last_product_line/{product_id}")
