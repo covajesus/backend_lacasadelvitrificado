@@ -2096,7 +2096,18 @@ class SaleClass:
             return value.replace(hour=23, minute=59, second=59)
         return value
 
-    def _report_sales_query(self, desde=None, hasta=None, status_id=None, customer=None, product=None):
+    def _report_sales_query(
+        self,
+        desde=None,
+        hasta=None,
+        status_id=None,
+        customer=None,
+        product=None,
+        product_id=None,
+        customer_id=None,
+        category_id=None,
+        document=None,
+    ):
         query = self.db.query(SaleModel)
         desde_dt = self._normalize_report_datetime(desde)
         hasta_dt = self._normalize_report_datetime(hasta, end_of_day=True)
@@ -2107,9 +2118,19 @@ class SaleClass:
             query = query.filter(SaleModel.added_date <= hasta_dt)
         if status_id not in (None, "", 0):
             query = query.filter(SaleModel.status_id == int(status_id))
+        if customer_id not in (None, "", 0):
+            query = query.filter(SaleModel.customer_id == int(customer_id))
+
+        document_term = str(document or "").strip()
+        if document_term:
+            if document_term.isdigit():
+                document_number = int(document_term)
+                query = query.filter(or_(SaleModel.id == document_number, SaleModel.folio == document_number))
+            else:
+                query = query.filter(SaleModel.id == -1)
 
         customer_term = (customer or "").strip()
-        if customer_term:
+        if customer_term and customer_id in (None, "", 0):
             like = f"%{customer_term}%"
             query = query.join(CustomerModel, CustomerModel.id == SaleModel.customer_id).filter(
                 or_(
@@ -2118,20 +2139,32 @@ class SaleClass:
                 )
             )
 
+        selected_product_id = None
+        if product_id not in (None, "", 0):
+            selected_product_id = int(product_id)
+
+        selected_category_id = None
+        if category_id not in (None, "", 0):
+            selected_category_id = int(category_id)
+
         product_term = (product or "").strip()
-        if product_term:
-            like = f"%{product_term}%"
-            query = (
-                query.join(SaleProductModel, SaleProductModel.sale_id == SaleModel.id)
-                .join(ProductModel, ProductModel.id == SaleProductModel.product_id)
-                .filter(
+        if selected_product_id or selected_category_id or product_term:
+            query = query.join(SaleProductModel, SaleProductModel.sale_id == SaleModel.id).join(
+                ProductModel, ProductModel.id == SaleProductModel.product_id
+            )
+            if selected_product_id:
+                query = query.filter(ProductModel.id == selected_product_id)
+            elif product_term:
+                like = f"%{product_term}%"
+                query = query.filter(
                     or_(
                         ProductModel.product.ilike(like),
                         ProductModel.code.ilike(like),
                     )
                 )
-                .distinct()
-            )
+            if selected_category_id:
+                query = query.filter(ProductModel.category_id == selected_category_id)
+            query = query.distinct()
 
         return query
 
@@ -2200,10 +2233,12 @@ class SaleClass:
             print(f"[ERROR] Traceback: {traceback.format_exc()}")
             return []
 
-    def get_sales_report(self, desde=None, hasta=None, status_id=None, customer=None, product=None):
+    def get_sales_report(self, desde=None, hasta=None, status_id=None, customer=None, product=None, product_id=None, customer_id=None, category_id=None):
         """Product sales report with optional date, status, customer and product filters."""
         try:
-            sales_query = self._report_sales_query(desde, hasta, status_id, customer, product)
+            sales_query = self._report_sales_query(
+                desde, hasta, status_id, customer, product, product_id, customer_id, category_id
+            )
             sale_ids = [sale.id for sale in sales_query.all()]
             period = self._report_period_payload(desde, hasta)
 
@@ -2233,8 +2268,12 @@ class SaleClass:
                 .filter(SaleProductModel.sale_id.in_(sale_ids))
             )
 
+            selected_product_id = int(product_id) if product_id not in (None, "", 0) else None
+            selected_category_id = int(category_id) if category_id not in (None, "", 0) else None
             product_term = (product or "").strip()
-            if product_term:
+            if selected_product_id:
+                products_query = products_query.filter(ProductModel.id == selected_product_id)
+            elif product_term:
                 like = f"%{product_term}%"
                 products_query = products_query.filter(
                     or_(
@@ -2242,6 +2281,8 @@ class SaleClass:
                         ProductModel.code.ilike(like),
                     )
                 )
+            if selected_category_id:
+                products_query = products_query.filter(ProductModel.category_id == selected_category_id)
 
             products_report = (
                 products_query
@@ -2323,10 +2364,15 @@ class SaleClass:
                 }
             }
 
-    def get_sales_list_report(self, desde=None, hasta=None, status_id=None, customer=None, product=None):
+    def get_sales_list_report(self, desde=None, hasta=None, status_id=None, customer=None, product=None, product_id=None, customer_id=None, document=None):
         """Sales listing report with totals and optional filters."""
         try:
-            sale_ids = [sale.id for sale in self._report_sales_query(desde, hasta, status_id, customer, product).all()]
+            sale_ids = [
+                sale.id
+                for sale in self._report_sales_query(
+                    desde, hasta, status_id, customer, product, product_id, customer_id, None, document
+                ).all()
+            ]
             period = self._report_period_payload(desde, hasta)
 
             if not sale_ids:
@@ -2386,10 +2432,15 @@ class SaleClass:
                 "summary": {"total_sales": 0, "date_from": None, "date_to": None},
             }
 
-    def get_customers_sales_report(self, desde=None, hasta=None, status_id=None, customer=None, product=None):
+    def get_customers_sales_report(self, desde=None, hasta=None, status_id=None, customer=None, product=None, customer_id=None):
         """Customer sales report with purchase counts, amounts and optional filters."""
         try:
-            sale_ids = [sale.id for sale in self._report_sales_query(desde, hasta, status_id, customer, product).all()]
+            sale_ids = [
+                sale.id
+                for sale in self._report_sales_query(
+                    desde, hasta, status_id, customer, product, None, customer_id
+                ).all()
+            ]
             period = self._report_period_payload(desde, hasta)
 
             if not sale_ids:
@@ -2474,77 +2525,111 @@ class SaleClass:
                 "summary": {"total_sales": 0, "total_customers": 0, "date_from": None, "date_to": None},
             }
 
-    def get_sales_time_report(self, desde=None, hasta=None, status_id=None, customer=None, product=None, group_by="day"):
-        """Sales grouped by day, month or year."""
+    def get_sales_time_report(self, desde=None, hasta=None, status_id=None, customer=None, product=None, group_by="day", product_id=None, customer_id=None):
+        """Daily sales detail by product line."""
         try:
-            grouping = (group_by or "day").strip().lower()
-            if grouping not in ("day", "month", "year"):
-                grouping = "day"
-
-            sales = (
-                self._report_sales_query(desde, hasta, status_id, customer, product)
-                .order_by(SaleModel.added_date.asc())
-                .all()
-            )
+            sale_ids = [
+                sale.id
+                for sale in self._report_sales_query(
+                    desde, hasta, status_id, customer, product, product_id, customer_id
+                ).all()
+            ]
             period = self._report_period_payload(desde, hasta)
 
-            grouped = {}
-            for sale in sales:
-                if not sale.added_date:
+            if not sale_ids:
+                return {
+                    "status": "success",
+                    "lines": [],
+                    "totals": self._empty_report_totals(),
+                    "summary": {"total_sales": 0, "total_lines": 0, **period},
+                }
+
+            rows = (
+                self.db.query(
+                    SaleModel,
+                    SaleProductModel,
+                    ProductModel,
+                    CustomerModel,
+                    UnitMeasureModel,
+                )
+                .join(SaleProductModel, SaleProductModel.sale_id == SaleModel.id)
+                .join(ProductModel, ProductModel.id == SaleProductModel.product_id)
+                .outerjoin(CustomerModel, CustomerModel.id == SaleModel.customer_id)
+                .outerjoin(UnitMeasureModel, UnitMeasureModel.id == ProductModel.unit_measure_id)
+                .filter(SaleModel.id.in_(sale_ids))
+                .order_by(SaleModel.added_date.desc(), SaleModel.id.desc(), ProductModel.product.asc())
+                .all()
+            )
+            quantity_by_product = {
+                feature.product_id: float(feature.quantity_per_package)
+                for feature in self.db.query(UnitFeatureModel).all()
+                if feature.quantity_per_package
+            }
+
+            selected_product_id = int(product_id) if product_id not in (None, "", 0) else None
+            product_term = (product or "").strip().lower()
+            lines = []
+            sale_totals = {}
+            for sale, sale_product, product_row, customer_row, unit_measure in rows:
+                if selected_product_id and product_row.id != selected_product_id:
                     continue
-                if grouping == "year":
-                    key = sale.added_date.strftime("%Y")
-                    label = key
-                elif grouping == "month":
-                    key = sale.added_date.strftime("%Y-%m")
-                    label = sale.added_date.strftime("%m-%Y")
-                else:
-                    key = sale.added_date.strftime("%Y-%m-%d")
-                    label = sale.added_date.strftime("%d-%m-%Y")
+                if product_term and not selected_product_id:
+                    product_name = (product_row.product or "").lower()
+                    product_code = (product_row.code or "").lower()
+                    if product_term not in product_name and product_term not in product_code:
+                        continue
 
-                bucket = grouped.setdefault(key, {
-                    "period": key,
-                    "label": label,
-                    "total_sales": 0,
-                    "subtotal": 0,
-                    "tax": 0,
-                    "total": 0,
+                quantity_packages = int(sale_product.quantity or 0)
+                quantity_per_package = quantity_by_product.get(product_row.id, 1)
+                quantity_real = quantity_packages * quantity_per_package
+                line_amount = float(sale_product.quantity or 0) * float(sale_product.price or 0)
+                sale_totals[sale.id] = {
+                    "subtotal": float(sale.subtotal or 0),
+                    "tax": float(sale.tax or 0),
+                    "total": float(sale.total or 0),
+                }
+                lines.append({
+                    "sale_id": sale.id,
+                    "added_date": sale.added_date.strftime("%Y-%m-%d") if sale.added_date else None,
+                    "day_label": sale.added_date.strftime("%d-%m-%Y") if sale.added_date else None,
+                    "customer_id": sale.customer_id,
+                    "social_reason": customer_row.social_reason if customer_row else None,
+                    "identification_number": customer_row.identification_number if customer_row else None,
+                    "status_id": sale.status_id,
+                    "product_id": product_row.id,
+                    "product_name": product_row.product,
+                    "product_code": product_row.code,
+                    "quantity_packages": quantity_packages,
+                    "quantity_real": quantity_real,
+                    "unit_measure_name": unit_measure.unit_measure if unit_measure else "N/A",
+                    "unit_price": float(sale_product.price or 0),
+                    "total_amount": line_amount,
                 })
-                bucket["total_sales"] += 1
-                bucket["subtotal"] += float(sale.subtotal or 0)
-                bucket["tax"] += float(sale.tax or 0)
-                bucket["total"] += float(sale.total or 0)
 
-            periods = []
-            subtotal = 0
-            tax = 0
-            total = 0
-            total_sales = 0
-            for key in sorted(grouped.keys()):
-                bucket = grouped[key]
-                bucket["average_ticket"] = round(bucket["total"] / bucket["total_sales"], 2) if bucket["total_sales"] else 0
-                periods.append(bucket)
-                subtotal += bucket["subtotal"]
-                tax += bucket["tax"]
-                total += bucket["total"]
-                total_sales += bucket["total_sales"]
+            line_amount_total = sum(line["total_amount"] for line in lines)
+            if selected_product_id or product_term:
+                totals = {"subtotal": line_amount_total, "tax": 0, "total": line_amount_total}
+            else:
+                totals = {
+                    "subtotal": sum(item["subtotal"] for item in sale_totals.values()),
+                    "tax": sum(item["tax"] for item in sale_totals.values()),
+                    "total": sum(item["total"] for item in sale_totals.values()),
+                }
 
             return {
                 "status": "success",
-                "periods": periods,
-                "group_by": grouping,
-                "totals": {"subtotal": subtotal, "tax": tax, "total": total},
-                "summary": {"total_sales": total_sales, **period},
+                "lines": lines,
+                "totals": totals,
+                "summary": {"total_sales": len(sale_totals), "total_lines": len(lines), **period},
             }
         except Exception as e:
             print(f"[ERROR] Error al generar informe por tiempo de venta: {str(e)}")
             return {
                 "status": "error",
                 "message": str(e),
-                "periods": [],
-                "group_by": group_by or "day",
+                "lines": [],
                 "totals": self._empty_report_totals(),
-                "summary": {"total_sales": 0, "date_from": None, "date_to": None},
+                "summary": {"total_sales": 0, "total_lines": 0, "date_from": None, "date_to": None},
             }
 
     def last_sales_product_snapshot_for_product(self, product_id: int):

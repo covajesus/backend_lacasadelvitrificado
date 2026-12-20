@@ -603,6 +603,9 @@ def sales_report(
     status_id: Optional[int] = Query(None, description="Estado de la venta"),
     customer: Optional[str] = Query(None, description="Razón social o RUT"),
     product: Optional[str] = Query(None, description="Nombre o código de producto"),
+    product_id: Optional[int] = Query(None, description="ID del producto"),
+    customer_id: Optional[int] = Query(None, description="ID del cliente"),
+    category_id: Optional[int] = Query(None, description="ID de la categoría"),
     session_user: UserLogin = Depends(get_current_active_user),
     db: Session = Depends(get_db)
 ):
@@ -615,6 +618,9 @@ def sales_report(
             status_id=status_id,
             customer=customer,
             product=product,
+            product_id=product_id,
+            customer_id=customer_id,
+            category_id=category_id,
         )
         return _report_response(report)
     except HTTPException:
@@ -634,6 +640,9 @@ def sales_list_report(
     status_id: Optional[int] = Query(None),
     customer: Optional[str] = Query(None),
     product: Optional[str] = Query(None),
+    product_id: Optional[int] = Query(None),
+    customer_id: Optional[int] = Query(None),
+    document: Optional[str] = Query(None),
     session_user: UserLogin = Depends(get_current_active_user),
     db: Session = Depends(get_db),
 ):
@@ -645,6 +654,9 @@ def sales_list_report(
             status_id=status_id,
             customer=customer,
             product=product,
+            product_id=product_id,
+            customer_id=customer_id,
+            document=document,
         )
         return _report_response(report)
     except HTTPException:
@@ -661,6 +673,9 @@ def sales_products_report(
     status_id: Optional[int] = Query(None),
     customer: Optional[str] = Query(None),
     product: Optional[str] = Query(None),
+    product_id: Optional[int] = Query(None),
+    customer_id: Optional[int] = Query(None),
+    category_id: Optional[int] = Query(None),
     session_user: UserLogin = Depends(get_current_active_user),
     db: Session = Depends(get_db),
 ):
@@ -672,6 +687,9 @@ def sales_products_report(
             status_id=status_id,
             customer=customer,
             product=product,
+            product_id=product_id,
+            customer_id=customer_id,
+            category_id=category_id,
         )
         return _report_response(report)
     except HTTPException:
@@ -688,6 +706,7 @@ def sales_customers_report(
     status_id: Optional[int] = Query(None),
     customer: Optional[str] = Query(None),
     product: Optional[str] = Query(None),
+    customer_id: Optional[int] = Query(None),
     session_user: UserLogin = Depends(get_current_active_user),
     db: Session = Depends(get_db),
 ):
@@ -699,6 +718,7 @@ def sales_customers_report(
             status_id=status_id,
             customer=customer,
             product=product,
+            customer_id=customer_id,
         )
         return _report_response(report)
     except HTTPException:
@@ -715,6 +735,8 @@ def sales_time_report(
     status_id: Optional[int] = Query(None),
     customer: Optional[str] = Query(None),
     product: Optional[str] = Query(None),
+    product_id: Optional[int] = Query(None),
+    customer_id: Optional[int] = Query(None),
     group_by: Optional[str] = Query("day"),
     session_user: UserLogin = Depends(get_current_active_user),
     db: Session = Depends(get_db),
@@ -728,6 +750,8 @@ def sales_time_report(
             customer=customer,
             product=product,
             group_by=group_by,
+            product_id=product_id,
+            customer_id=customer_id,
         )
         return _report_response(report)
     except HTTPException:
