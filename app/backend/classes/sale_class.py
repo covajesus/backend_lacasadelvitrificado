@@ -2524,8 +2524,24 @@ class SaleClass:
                 "summary": {"total_sales": 0, "total_customers": 0, "date_from": None, "date_to": None},
             }
 
+    def _report_datetime(self, value):
+        if value is None or value == "":
+            return None
+        if isinstance(value, datetime):
+            return value
+        if hasattr(value, "year") and hasattr(value, "month") and hasattr(value, "day") and not hasattr(value, "hour"):
+            return datetime(value.year, value.month, value.day)
+        if isinstance(value, str):
+            return datetime.strptime(value.strip()[:19], "%Y-%m-%d %H:%M:%S") if " " in value.strip() else datetime.strptime(value.strip()[:10], "%Y-%m-%d")
+        return None
+
+    def _average_or_none(self, values):
+        if not values:
+            return None
+        return round(sum(values) / len(values), 1)
+
     def get_sales_time_report(self, desde=None, hasta=None, status_id=None, customer=None, product=None, group_by="day", product_id=None, customer_id=None):
-        """Daily sales detail by product line."""
+        """Average sell-through time by product."""
         try:
             sale_ids = [
                 sale.id
@@ -2540,7 +2556,13 @@ class SaleClass:
                     "status": "success",
                     "lines": [],
                     "totals": self._empty_report_totals(),
-                    "summary": {"total_sales": 0, "total_lines": 0, **period},
+                    "summary": {
+                        "total_sales": 0,
+                        "total_products": 0,
+                        "avg_days_between_sales": None,
+                        "avg_days_to_sell": None,
+                        **period,
+                    },
                 }
 
             rows = (
@@ -2548,15 +2570,16 @@ class SaleClass:
                     SaleModel,
                     SaleProductModel,
                     ProductModel,
-                    CustomerModel,
                     UnitMeasureModel,
+                    LotModel,
                 )
                 .join(SaleProductModel, SaleProductModel.sale_id == SaleModel.id)
                 .join(ProductModel, ProductModel.id == SaleProductModel.product_id)
-                .outerjoin(CustomerModel, CustomerModel.id == SaleModel.customer_id)
                 .outerjoin(UnitMeasureModel, UnitMeasureModel.id == ProductModel.unit_measure_id)
+                .outerjoin(LotItemModel, LotItemModel.id == SaleProductModel.lot_item_id)
+                .outerjoin(LotModel, LotModel.id == LotItemModel.lot_id)
                 .filter(SaleModel.id.in_(sale_ids))
-                .order_by(SaleModel.added_date.desc(), SaleModel.id.desc(), ProductModel.product.asc())
+                .order_by(ProductModel.product.asc(), SaleModel.added_date.asc(), SaleModel.id.asc())
                 .all()
             )
             quantity_by_product = {
@@ -2567,9 +2590,10 @@ class SaleClass:
 
             selected_product_id = int(product_id) if product_id not in (None, "", 0) else None
             product_term = (product or "").strip().lower()
-            lines = []
+            grouped = {}
             sale_totals = {}
-            for sale, sale_product, product_row, customer_row, unit_measure in rows:
+
+            for sale, sale_product, product_row, unit_measure, lot_row in rows:
                 if selected_product_id and product_row.id != selected_product_id:
                     continue
                 if product_term and not selected_product_id:
@@ -2578,48 +2602,92 @@ class SaleClass:
                     if product_term not in product_name and product_term not in product_code:
                         continue
 
-                quantity_packages = int(sale_product.quantity or 0)
+                quantity_packages = float(sale_product.quantity or 0)
                 quantity_per_package = quantity_by_product.get(product_row.id, 1)
                 quantity_real = quantity_packages * quantity_per_package
                 line_amount = float(sale_product.quantity or 0) * float(sale_product.price or 0)
+                sale_dt = self._report_datetime(sale.added_date)
+                arrival_dt = self._report_datetime(lot_row.arrival_date) if lot_row else None
+
+                bucket = grouped.setdefault(product_row.id, {
+                    "product_id": product_row.id,
+                    "product_name": product_row.product,
+                    "product_code": product_row.code,
+                    "unit_measure_name": unit_measure.unit_measure if unit_measure else "N/A",
+                    "sale_ids": set(),
+                    "sale_datetimes": [],
+                    "days_to_sell": [],
+                    "total_quantity_real": 0,
+                    "total_amount": 0,
+                    "last_sale": None,
+                })
+                bucket["sale_ids"].add(sale.id)
+                if sale_dt:
+                    bucket["sale_datetimes"].append(sale_dt)
+                    if bucket["last_sale"] is None or sale_dt > bucket["last_sale"]:
+                        bucket["last_sale"] = sale_dt
+                    if arrival_dt:
+                        days_to_sell = (sale_dt - arrival_dt).total_seconds() / 86400
+                        if days_to_sell >= 0:
+                            bucket["days_to_sell"].append(days_to_sell)
+                bucket["total_quantity_real"] += quantity_real
+                bucket["total_amount"] += line_amount
                 sale_totals[sale.id] = {
                     "subtotal": float(sale.subtotal or 0),
                     "tax": float(sale.tax or 0),
                     "total": float(sale.total or 0),
                 }
+
+            lines = []
+            between_values = []
+            sell_values = []
+            for bucket in grouped.values():
+                unique_sales = sorted(set(bucket["sale_datetimes"]))
+                intervals = [
+                    (unique_sales[index] - unique_sales[index - 1]).total_seconds() / 86400
+                    for index in range(1, len(unique_sales))
+                ]
+                avg_between = self._average_or_none(intervals)
+                avg_to_sell = self._average_or_none(bucket["days_to_sell"])
+                if avg_between is not None:
+                    between_values.append(avg_between)
+                if avg_to_sell is not None:
+                    sell_values.append(avg_to_sell)
                 lines.append({
-                    "sale_id": sale.id,
-                    "added_date": sale.added_date.strftime("%Y-%m-%d") if sale.added_date else None,
-                    "day_label": sale.added_date.strftime("%d-%m-%Y") if sale.added_date else None,
-                    "customer_id": sale.customer_id,
-                    "social_reason": customer_row.social_reason if customer_row else None,
-                    "identification_number": customer_row.identification_number if customer_row else None,
-                    "status_id": sale.status_id,
-                    "product_id": product_row.id,
-                    "product_name": product_row.product,
-                    "product_code": product_row.code,
-                    "quantity_packages": quantity_packages,
-                    "quantity_real": quantity_real,
-                    "unit_measure_name": unit_measure.unit_measure if unit_measure else "N/A",
-                    "unit_price": float(sale_product.price or 0),
-                    "total_amount": line_amount,
+                    "product_id": bucket["product_id"],
+                    "product_name": bucket["product_name"],
+                    "product_code": bucket["product_code"],
+                    "unit_measure_name": bucket["unit_measure_name"],
+                    "total_sales": len(bucket["sale_ids"]),
+                    "total_quantity_real": bucket["total_quantity_real"],
+                    "avg_days_between_sales": avg_between,
+                    "avg_days_to_sell": avg_to_sell,
+                    "last_sale": bucket["last_sale"].strftime("%Y-%m-%d") if bucket["last_sale"] else None,
+                    "total_amount": bucket["total_amount"],
                 })
 
-            line_amount_total = sum(line["total_amount"] for line in lines)
-            if selected_product_id or product_term:
-                totals = {"subtotal": line_amount_total, "tax": 0, "total": line_amount_total}
-            else:
-                totals = {
-                    "subtotal": sum(item["subtotal"] for item in sale_totals.values()),
-                    "tax": sum(item["tax"] for item in sale_totals.values()),
-                    "total": sum(item["total"] for item in sale_totals.values()),
-                }
+            lines.sort(key=lambda item: (
+                item["avg_days_between_sales"] is None,
+                item["avg_days_between_sales"] if item["avg_days_between_sales"] is not None else 0,
+                item["product_name"] or "",
+            ))
 
+            totals = {
+                "subtotal": sum(item["subtotal"] for item in sale_totals.values()),
+                "tax": sum(item["tax"] for item in sale_totals.values()),
+                "total": sum(item["total"] for item in sale_totals.values()),
+            }
             return {
                 "status": "success",
                 "lines": lines,
                 "totals": totals,
-                "summary": {"total_sales": len(sale_totals), "total_lines": len(lines), **period},
+                "summary": {
+                    "total_sales": len(sale_totals),
+                    "total_products": len(lines),
+                    "avg_days_between_sales": self._average_or_none(between_values),
+                    "avg_days_to_sell": self._average_or_none(sell_values),
+                    **period,
+                },
             }
         except Exception as e:
             print(f"[ERROR] Error al generar informe por tiempo de venta: {str(e)}")
@@ -2628,7 +2696,14 @@ class SaleClass:
                 "message": str(e),
                 "lines": [],
                 "totals": self._empty_report_totals(),
-                "summary": {"total_sales": 0, "total_lines": 0, "date_from": None, "date_to": None},
+                "summary": {
+                    "total_sales": 0,
+                    "total_products": 0,
+                    "avg_days_between_sales": None,
+                    "avg_days_to_sell": None,
+                    "date_from": None,
+                    "date_to": None,
+                },
             }
 
     def last_sales_product_snapshot_for_product(self, product_id: int):
