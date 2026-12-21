@@ -6,7 +6,16 @@ from sqlalchemy.orm import Session
 
 from app.backend.db.database import get_db
 from app.backend.mcp.config import DEFAULT_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS
+from app.backend.mcp.config import RESOURCE_METADATA_URL
 from app.backend.mcp.oauth import unauthorized_response, user_from_access_token
+
+DISCOVERY_METHODS = {
+    "initialize",
+    "notifications/initialized",
+    "notifications/cancelled",
+    "ping",
+    "tools/list",
+}
 from app.backend.mcp.tool_definitions import TOOLS
 from app.backend.mcp.tools import HANDLERS
 
@@ -52,6 +61,20 @@ def _handle_message(message: dict, db: Session, user):
     params = message.get("params") or {}
     is_notification = "id" not in message
 
+    if method == "tools/call" and user is None:
+        return _result(request_id, {
+            "content": [{
+                "type": "text",
+                "text": "Se requiere iniciar sesión con un usuario administrador para usar esta acción.",
+            }],
+            "isError": True,
+            "_meta": {
+                "mcp/www_authenticate": [
+                    f'Bearer realm="mcp", resource_metadata="{RESOURCE_METADATA_URL}", scope="mcp", error="invalid_token", error_description="Se requiere autenticación de administrador."'
+                ]
+            },
+        })
+
     if method == "initialize":
         requested = str(params.get("protocolVersion") or DEFAULT_PROTOCOL_VERSION)
         version = requested if requested in SUPPORTED_PROTOCOL_VERSIONS else DEFAULT_PROTOCOL_VERSION
@@ -95,13 +118,31 @@ def _handle_message(message: dict, db: Session, user):
 async def mcp_post(request: Request, db: Session = Depends(get_db)):
     token = _bearer(request)
     user = user_from_access_token(token, db) if token else None
-    if user is None:
-        return unauthorized_response()
 
     try:
         payload = await request.json()
     except Exception:
         return JSONResponse(_error(None, -32700, "Parse error"), status_code=400)
+
+    messages = payload if isinstance(payload, list) else [payload]
+    needs_auth = any(
+        isinstance(message, dict)
+        and message.get("method") not in DISCOVERY_METHODS
+        and "id" in message
+        for message in messages
+    )
+    # Tool calls without a valid administrator token must challenge OAuth.
+    if user is None and any(
+        isinstance(message, dict) and message.get("method") == "tools/call"
+        for message in messages
+    ):
+        return unauthorized_response()
+
+    if user is None and needs_auth and not any(
+        isinstance(message, dict) and message.get("method") in DISCOVERY_METHODS
+        for message in messages
+    ):
+        return unauthorized_response()
 
     if isinstance(payload, list):
         responses = []
@@ -120,11 +161,7 @@ async def mcp_post(request: Request, db: Session = Depends(get_db)):
 
 
 @router.get("/mcp")
-def mcp_get(request: Request, db: Session = Depends(get_db)):
-    token = _bearer(request)
-    user = user_from_access_token(token, db) if token else None
-    if user is None:
-        return unauthorized_response()
+def mcp_get():
     return Response(status_code=405, headers={"Allow": "POST, DELETE"})
 
 
