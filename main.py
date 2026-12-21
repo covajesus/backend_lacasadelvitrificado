@@ -33,6 +33,8 @@ from app.backend.routers.promotions import promotions
 from app.backend.routers.advertising import advertising
 from app.backend.routers.error_logs import error_logs
 from app.backend.classes.error_log_class import ErrorLogClass
+from app.backend.mcp.server import router as mcp_router
+from app.backend.mcp.oauth import router as mcp_oauth_router
 
 app = FastAPI(root_path="/api")
 application = app
@@ -155,6 +157,8 @@ app.include_router(internal_uses)
 app.include_router(promotions)
 app.include_router(advertising)
 app.include_router(error_logs)
+app.include_router(mcp_router)
+app.include_router(mcp_oauth_router)
 
 if __name__ == "__main__":
     uvicorn.run("main:app", port=8000, reload=True)
