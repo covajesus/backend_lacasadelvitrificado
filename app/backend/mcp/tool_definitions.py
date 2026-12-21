@@ -18,6 +18,9 @@ def _tool(name, description, properties, required=None, annotations=None):
             "additionalProperties": False,
         },
         "annotations": annotations or READ,
+        "securitySchemes": [
+            {"type": "oauth2", "scopes": ["mcp"]},
+        ],
         "_meta": {
             "securitySchemes": [
                 {"type": "oauth2", "scopes": ["mcp"]},
