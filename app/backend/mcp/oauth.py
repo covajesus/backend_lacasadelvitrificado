@@ -117,6 +117,7 @@ def unauthorized_response() -> JSONResponse:
 
 @router.get("/.well-known/oauth-protected-resource")
 @router.get("/.well-known/oauth-protected-resource/mcp")
+@router.get("/.well-known/oauth-protected-resource/api")
 @router.get("/.well-known/oauth-protected-resource/api/mcp")
 def oauth_protected_resource():
     return protected_resource_metadata()
@@ -124,7 +125,10 @@ def oauth_protected_resource():
 
 @router.get("/.well-known/oauth-authorization-server")
 @router.get("/.well-known/oauth-authorization-server/api")
+@router.get("/.well-known/oauth-authorization-server/api/mcp")
 @router.get("/.well-known/openid-configuration")
+@router.get("/.well-known/openid-configuration/api")
+@router.get("/.well-known/openid-configuration/api/mcp")
 def oauth_authorization_server():
     return authorization_server_metadata()
 
