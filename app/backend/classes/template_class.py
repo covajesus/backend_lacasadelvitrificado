@@ -3,6 +3,7 @@ import pdfkit
 from io import BytesIO
 from app.backend.db.models import (
     SupplierModel,
+    CurrencyModel,
     ProductModel,
     CategoryModel,
     UnitFeatureModel,
@@ -86,6 +87,67 @@ class TemplateClass:
                 return f"{num:,.2f}".replace(',', 'X').replace('.', ',').replace('X', '.')
         except (ValueError, TypeError):
             return "0"
+
+    def shopping_currency_symbol(self, data: ShoppingCreateInput, shopping_id=None) -> str:
+        shopping = None
+        if shopping_id:
+            shopping = self.db.query(ShoppingModel).filter(ShoppingModel.id == shopping_id).first()
+        currency_id = getattr(shopping, "currency_id", None) if shopping else None
+        supplier_id = getattr(data, "supplier_id", None) or (shopping.supplier_id if shopping else None)
+        if not currency_id and supplier_id:
+            supplier = self.db.query(SupplierModel).filter(SupplierModel.id == supplier_id).first()
+            currency_id = getattr(supplier, "currency_id", None) if supplier else None
+        if currency_id:
+            currency = (
+                self.db.query(CurrencyModel)
+                .filter(CurrencyModel.currency_id == currency_id)
+                .first()
+            )
+            if currency and currency.currency_symbol:
+                return currency.currency_symbol
+        shopping_type_id = getattr(shopping, "shopping_type_id", None) if shopping else getattr(data, "shopping_type_id", None)
+        return "$" if int(shopping_type_id or 1) == 2 else "€"
+
+    def format_money(self, value, symbol: str) -> str:
+        return f"{symbol} {self.format_currency(value)}"
+
+    def shopping_supplier_name(self, data: ShoppingCreateInput, shopping_id=None) -> str:
+        supplier_id = getattr(data, "supplier_id", None)
+        if not supplier_id and shopping_id:
+            shopping = self.db.query(ShoppingModel).filter(ShoppingModel.id == shopping_id).first()
+            supplier_id = shopping.supplier_id if shopping else None
+        if not supplier_id:
+            return ""
+        supplier = self.db.query(SupplierModel).filter(SupplierModel.id == supplier_id).first()
+        return supplier.supplier if supplier and supplier.supplier else ""
+
+    def get_shopping_page_header(self, shopping_number, date_label, date_value, supplier_name="") -> str:
+        vitrificado_logo_url = "file:/var/www/api.lacasadelvitrificado.com/public/assets/vitrificado-logo.png"
+        supplier_html = (
+            f"<br>Proveedor: {html.escape(str(supplier_name))}"
+            if supplier_name
+            else ""
+        )
+        return f"""
+        <div class="header">
+            <img src="{vitrificado_logo_url}" class="vitrificado_logo" />
+        </div>
+
+        <div class="title">
+            <h2>Orden de Compra N° {shopping_number}</h2>
+        </div>
+
+        <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 20px;">
+            <div>
+                <strong>Vitrificadoschile Compañia Limitada</strong><br>
+                Av. Pres. Kennedy 7440 of.901<br>
+                7650618 Santiago - Chile{supplier_html}
+            </div>
+            <div style="text-align: right;">
+                {date_label}: {date_value}
+            </div>
+        </div>
+            """
 
     def calculate_shopping_totals(self, data: ShoppingCreateInput, shopping_id: int):
         """Calcula todos los totales necesarios para el template"""
@@ -206,38 +268,13 @@ class TemplateClass:
         return pallets
 
     def generate_shopping_html_for_own_company(self, data: ShoppingCreateInput, id) -> str:
-        logo_url = "file:/var/www/api.lacasadelvitrificado.com/public/assets/logo.png"
-        vitrificado_logo_url = "file:/var/www/api.lacasadelvitrificado.com/public/assets/vitrificado-logo.png"
         shopping_number = str(data.shopping_number)
-        date = datetime.utcnow().strftime("%Y-%m-%d")
+        date = datetime.utcnow().strftime("%d-%m-%Y")
+        currency_symbol = self.shopping_currency_symbol(data, id)
+        supplier_name = self.shopping_supplier_name(data, id)
 
-        # Función auxiliar para generar la cabecera completa
         def get_page_header():
-            return f"""
-        <div class="header">
-            <img src="{vitrificado_logo_url}" class="vitrificado_logo float-left" />
-            &ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;
-            &ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;
-            &ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;
-            &ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;
-            &ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;            <img src="{logo_url}" class="logo float-right" />
-        </div>
-
-        <div class="title">
-            <h2>Purchase Order #{shopping_number}</h2>
-        </div>
-
-        <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 20px;">
-            <div>
-                <strong>Vitrificadoschile Compañia Limitada</strong><br>
-                Av. Pres. Kennedy 7440 of.901<br>
-                7650618 Santiago - Chile
-            </div>
-            <div style="text-align: right;">
-                Date: {date}
-            </div>
-        </div>
-            """
+            return self.get_shopping_page_header(shopping_number, "Fecha", date, supplier_name)
 
         html = f"""
         <html>
@@ -265,12 +302,12 @@ class TemplateClass:
         <table>
             <thead>
             <tr>
-                <th>Pos Item no.</th>
-                <th>Description</th>
-                <th>Kg/Lts/Un</th>
-                <th>Cont</th>
-                <th>Price</th>
-                <th>Amount</th>
+                <th>Código</th>
+                <th>Descripción</th>
+                <th>Kg/Lts/Und</th>
+                <th>Envases</th>
+                <th>Precio</th>
+                <th>Monto</th>
             </tr>
             </thead>
             <tbody>
@@ -287,19 +324,19 @@ class TemplateClass:
             totals_html = f"""
         <div style="margin-top: 20px; font-size: 12px; text-align: right; border-top: 1px solid #ddd; padding-top: 15px;">
             <div style="margin-bottom: 8px;">
-                <strong>Total Kilograms:</strong> {self.format_currency(totals['total_kg'])} Kg
+                <strong>Total kilogramos:</strong> {self.format_currency(totals['total_kg'])} Kg
             </div>
             <div style="margin-bottom: 8px;">
-                <strong>Total Liters:</strong> {self.format_currency(totals['total_lts'])} Lts
+                <strong>Total litros:</strong> {self.format_currency(totals['total_lts'])} Lts
             </div>
             <div style="margin-bottom: 8px;">
-                <strong>Total Units:</strong> {self.format_currency(totals['total_und'])} Units
+                <strong>Total unidades:</strong> {self.format_currency(totals['total_und'])} Und
             </div>
             <div style="margin-bottom: 8px;">
-                <strong>Total Shipping (Kg):</strong> {self.format_currency(totals['total_shipping_kg'])} Kg
+                <strong>Total despacho (Kg):</strong> {self.format_currency(totals['total_shipping_kg'])} Kg
             </div>
             <div style="margin-bottom: 8px;">
-                <strong>Total Pallets (Units):</strong> {self.format_currency(totals['total_pallets'])} Units
+                <strong>Total pallets:</strong> {self.format_currency(totals['total_pallets'])} Und
             </div>"""
             
             # Mostrar descuento si hay prepago
@@ -307,19 +344,19 @@ class TemplateClass:
                 discount_amount = totals['total_without_discount'] - totals['total_with_discount']
                 totals_html += f"""
             <div style="margin-bottom: 8px;">
-                <strong>Discount:</strong> €. {self.format_currency(discount_amount)}
+                <strong>Descuento:</strong> {self.format_money(discount_amount, currency_symbol)}
             </div>"""
 
             totals_html += f"""
             <div style="margin-bottom: 8px;">
-                <strong>Total without Discount:</strong> €. {self.format_currency(totals['total_without_discount'])}
+                <strong>Total sin descuento:</strong> {self.format_money(totals['total_without_discount'], currency_symbol)}
             </div>"""
 
             # Mostrar total con descuento solo si hay prepago
             if totals['has_prepaid'] and totals['total_with_discount'] is not None:
                 totals_html += f"""
             <div style="margin-bottom: 8px;">
-                <strong>Total with Discount ({self.format_number(totals['prepaid_discount_percentage'])}%):</strong> €. {self.format_currency(totals['total_with_discount'])}
+                <strong>Total con descuento ({self.format_number(totals['prepaid_discount_percentage'])}%):</strong> {self.format_money(totals['total_with_discount'], currency_symbol)}
             </div>"""
 
             totals_html += "</div>"
@@ -340,7 +377,7 @@ class TemplateClass:
         # Comenzar primera tabla
         for i, item in enumerate(sorted_products):
             product_data = self.db.query(ProductModel).filter(ProductModel.id == item.product_id).first()
-            unit = {1: "Kg", 2: "Lts", 3: "Units"}.get(item.unit_measure_id, "")
+            unit = {1: "Kg", 2: "Lts", 3: "Und"}.get(item.unit_measure_id, "")
             
             # Si es el primer elemento o cambiamos de categoría, agregamos header de categoría
             category_changed = item.category_id != current_category_id
@@ -356,12 +393,12 @@ class TemplateClass:
         <table>
             <thead>
                 <tr>
-                    <th>Code</th>
-                    <th>Product</th>
-                    <th>Kg/Lts/Un</th>
-                    <th>Cont</th>
-                    <th>Unit Cost</th>
-                    <th>Amount</th>
+                    <th>Código</th>
+                    <th>Descripción</th>
+                    <th>Kg/Lts/Und</th>
+                    <th>Envases</th>
+                    <th>Precio</th>
+                    <th>Monto</th>
                 </tr>
             </thead>
             <tbody>
@@ -389,8 +426,8 @@ class TemplateClass:
                 <td>{self.truncate_text(product_data.product)}</td>
                 <td>{self.format_number(item.quantity_to_buy)} {unit}</td>
                 <td>{self.format_number(item.quantity)}</td>
-                <td>€. {self.format_currency(item.final_unit_cost)}</td>
-                <td>€. {self.format_currency(float(item.quantity_to_buy) * float(item.final_unit_cost))}</td>
+                <td>{self.format_money(item.final_unit_cost, currency_symbol)}</td>
+                <td>{self.format_money(float(item.quantity_to_buy) * float(item.final_unit_cost), currency_symbol)}</td>
             </tr>
             """
             row_count += 1
@@ -409,39 +446,14 @@ class TemplateClass:
         return html
 
     def generate_shopping_html_for_customs_company(self, data: ShoppingCreateInput, id) -> str:
-        logo_url = "file:/var/www/api.lacasadelvitrificado.com/public/assets/logo.png"
-        vitrificado_logo_url = "file:/var/www/api.lacasadelvitrificado.com/public/assets/vitrificado-logo.png"
         shopping_data = self.db.query(ShoppingModel).filter(ShoppingModel.id == id).first()
         shopping_number = str(shopping_data.shopping_number) if shopping_data and shopping_data.shopping_number else str(id)
-        date = datetime.utcnow().strftime("%Y-%m-%d")
+        date = datetime.utcnow().strftime("%d-%m-%Y")
+        currency_symbol = self.shopping_currency_symbol(data, id)
+        supplier_name = self.shopping_supplier_name(data, id)
 
-        # Función auxiliar para generar la cabecera completa
         def get_page_header():
-            return f"""
-        <div class="header">
-            <img src="{vitrificado_logo_url}" class="vitrificado_logo float-left" />
-            &ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;
-            &ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;
-            &ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;
-            &ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;
-            &ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;            <img src="{logo_url}" class="logo float-right" />
-        </div>
-
-        <div class="title">
-            <h2>Purchase Order #{shopping_number}</h2>
-        </div>
-
-        <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 20px;">
-            <div>
-                <strong>Vitrificadoschile Compañia Limitada</strong><br>
-                Av. Pres. Kennedy 7440 of.901<br>
-                7650618 Santiago - Chile
-            </div>
-            <div style="text-align: right;">
-                Date: {date}
-            </div>
-        </div>
-            """
+            return self.get_shopping_page_header(shopping_number, "Fecha", date, supplier_name)
 
         # Calcular todos los totales adicionales AL PRINCIPIO
         totals = self.calculate_shopping_totals(data, id)
@@ -451,19 +463,19 @@ class TemplateClass:
             totals_html = f"""
         <div style="margin-top: 20px; font-size: 12px; text-align: right; border-top: 1px solid #ddd; padding-top: 15px;">
             <div style="margin-bottom: 8px;">
-                <strong>Total Kilograms:</strong> {self.format_currency(totals['total_kg'])} Kg
+                <strong>Total kilogramos:</strong> {self.format_currency(totals['total_kg'])} Kg
             </div>
             <div style="margin-bottom: 8px;">
-                <strong>Total Liters:</strong> {self.format_currency(totals['total_lts'])} Lts
+                <strong>Total litros:</strong> {self.format_currency(totals['total_lts'])} Lts
             </div>
             <div style="margin-bottom: 8px;">
-                <strong>Total Units:</strong> {self.format_currency(totals['total_und'])} Units
+                <strong>Total unidades:</strong> {self.format_currency(totals['total_und'])} Und
             </div>
             <div style="margin-bottom: 8px;">
-                <strong>Total Shipping (Kg):</strong> {self.format_currency(totals['total_shipping_kg'])} Kg
+                <strong>Total despacho (Kg):</strong> {self.format_currency(totals['total_shipping_kg'])} Kg
             </div>
             <div style="margin-bottom: 8px;">
-                <strong>Total Pallets (Units):</strong> {self.format_currency(totals['total_pallets'])} Units
+                <strong>Total pallets:</strong> {self.format_currency(totals['total_pallets'])} Und
             </div>"""
             
             # Mostrar descuento si hay prepago
@@ -471,19 +483,19 @@ class TemplateClass:
                 discount_amount = totals['total_without_discount'] - totals['total_with_discount']
                 totals_html += f"""
             <div style="margin-bottom: 8px;">
-                <strong>Discount:</strong> €. {self.format_currency(discount_amount)}
+                <strong>Descuento:</strong> {self.format_money(discount_amount, currency_symbol)}
             </div>"""
 
             totals_html += f"""
             <div style="margin-bottom: 8px;">
-                <strong>Total without Discount:</strong> €. {self.format_currency(totals['total_without_discount'])}
+                <strong>Total sin descuento:</strong> {self.format_money(totals['total_without_discount'], currency_symbol)}
             </div>"""
 
             # Mostrar total con descuento solo si hay prepago
             if totals['has_prepaid'] and totals['total_with_discount'] is not None:
                 totals_html += f"""
             <div style="margin-bottom: 8px;">
-                <strong>Total with Discount ({self.format_number(totals['prepaid_discount_percentage'])}%):</strong> €. {self.format_currency(totals['total_with_discount'])}
+                <strong>Total con descuento ({self.format_number(totals['prepaid_discount_percentage'])}%):</strong> {self.format_money(totals['total_with_discount'], currency_symbol)}
             </div>"""
 
             totals_html += "</div>"
@@ -519,12 +531,12 @@ class TemplateClass:
             <table>
                 <thead>
                     <tr>
-                        <th>Pos Item no.</th>
-                        <th>Description</th>
-                        <th>Cont</th>
-                        <th>Kg/Lts/Un</th>
-                        <th>Price</th>
-                        <th>Amount</th>
+                        <th>Código</th>
+                        <th>Descripción</th>
+                        <th>Kg/Lts/Und</th>
+                        <th>Envases</th>
+                        <th>Precio</th>
+                        <th>Monto</th>
                     </tr>
                     </thead>
                     <tbody>
@@ -564,7 +576,7 @@ class TemplateClass:
                 except ValueError:
                     raise ValueError(f"Error al convertir valores de UnitFeatureModel a float (product_id={item.product_id})")
 
-            unit = {1: "Kg", 2: "Lts", 3: "Units"}.get(item.unit_measure_id, "")
+            unit = {1: "Kg", 2: "Lts", 3: "Und"}.get(item.unit_measure_id, "")
             
             # Si es el primer elemento o cambiamos de categoría, agregamos header de categoría
             category_changed = item.category_id != current_category_id
@@ -580,12 +592,12 @@ class TemplateClass:
         <table>
             <thead>
                 <tr>
-                    <th>Pos Item no.</th>
-                    <th>Description</th>
-                    <th>Cont</th>
-                    <th>Kg/Lts/Un</th>
-                    <th>Price</th>
-                    <th>Amount</th>
+                    <th>Código</th>
+                    <th>Descripción</th>
+                    <th>Kg/Lts/Und</th>
+                    <th>Envases</th>
+                    <th>Precio</th>
+                    <th>Monto</th>
                 </tr>
             </thead>
             <tbody>
@@ -613,8 +625,8 @@ class TemplateClass:
                 <td>{self.truncate_text(product_data.product)}</td>
                 <td>{self.format_number(item.quantity_to_buy)} {unit}</td>
                 <td>{self.format_number(item.quantity)}</td>
-                <td>€. {self.format_currency(item.final_unit_cost)}</td>
-                <td>€. {self.format_currency(item.quantity_to_buy * item.final_unit_cost)}</td>
+                <td>{self.format_money(item.final_unit_cost, currency_symbol)}</td>
+                <td>{self.format_money(item.quantity_to_buy * item.final_unit_cost, currency_symbol)}</td>
             </tr>
             """
             row_count += 1
@@ -635,8 +647,8 @@ class TemplateClass:
             <table>
                 <thead>
                     <tr>
-                        <th>Total Weight</th>
-                        <th>Pallet Number</th>
+                        <th>Peso total</th>
+                        <th>Cantidad de pallets</th>
                     </tr>
                     </thead>
                     <tbody>
@@ -698,38 +710,12 @@ class TemplateClass:
         return html
     
     def generate_shopping_html_for_supplier(self, data: ShoppingCreateInput, id) -> str:
-        logo_url = "file:/var/www/api.lacasadelvitrificado.com/public/assets/logo.png"
-        vitrificado_logo_url = "file:/var/www/api.lacasadelvitrificado.com/public/assets/vitrificado-logo.png"
         shopping_number = str(data.shopping_number)
-        date = datetime.utcnow().strftime("%Y-%m-%d")
+        date = datetime.utcnow().strftime("%d-%m-%Y")
+        supplier_name = self.shopping_supplier_name(data, id)
 
-        # Función auxiliar para generar la cabecera completa
         def get_page_header():
-            return f"""
-        <div class="header">
-            <img src="{vitrificado_logo_url}" class="vitrificado_logo float-left" />
-            &ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;
-            &ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;
-            &ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;
-            &ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;
-            &ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;&ensp;            <img src="{logo_url}" class="logo float-right" />
-        </div>
-
-        <div class="title">
-            <h2>Purchase Order #{shopping_number}</h2>
-        </div>
-
-        <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 20px;">
-            <div>
-                <strong>Vitrificadoschile Compañia Limitada</strong><br>
-                Av. Pres. Kennedy 7440 of.901<br>
-                7650618 Santiago - Chile
-            </div>
-            <div style="text-align: right;">
-                Date: {date}
-            </div>
-        </div>
-            """
+            return self.get_shopping_page_header(shopping_number, "Fecha", date, supplier_name)
 
         html = f"""
         <html>
@@ -757,10 +743,10 @@ class TemplateClass:
         <table>
             <thead>
             <tr>
-                <th>Pos Item no.</th>
-                <th>Description</th>
-                <th>Kg/Lts/Un</th>
-                <th>Cont</th>
+                <th>Código</th>
+                <th>Descripción</th>
+                <th>Kg/Lts/Und</th>
+                <th>Envases</th>
             </tr>
             </thead>
             <tbody>
@@ -784,7 +770,7 @@ class TemplateClass:
         # Comenzar primera tabla
         for i, item in enumerate(sorted_products):
             product_data = self.db.query(ProductModel).filter(ProductModel.id == item.product_id).first()
-            unit = {1: "Kg", 2: "Lts", 3: "Units"}.get(item.unit_measure_id, "")
+            unit = {1: "Kg", 2: "Lts", 3: "Und"}.get(item.unit_measure_id, "")
             
             # Si es el primer elemento o cambiamos de categoría, agregamos header de categoría
             category_changed = item.category_id != current_category_id
@@ -795,17 +781,17 @@ class TemplateClass:
             </tbody>
         </table>
         <div style='width:100%;'>
-            <span style='float:left; font-size:16px; font-style:italic; color:#000; margin-top:50px;'>Continue on the next page</span>
+            <span style='float:left; font-size:16px; font-style:italic; color:#000; margin-top:50px;'>Continúa en la página siguiente</span>
         </div>
         <div style="page-break-before: always;"></div>
         {get_page_header()}
         <table>
             <thead>
                 <tr>
-                    <th>Pos Item no.</th>
-                    <th>Description</th>
-                    <th>Kg/Lts/Un</th>
-                    <th>Cont</th>
+                    <th>Código</th>
+                    <th>Descripción</th>
+                    <th>Kg/Lts/Und</th>
+                    <th>Envases</th>
                 </tr>
             </thead>
             <tbody>
@@ -1559,9 +1545,9 @@ class TemplateClass:
 
 
     def spanish_generate_email_content_html(self, data: ShoppingCreateInput) -> str:
-        logo_url = "https://api.lacasadelvitrificado.com/public/assets/logo.png"
         vitrificado_logo_url = "https://api.lacasadelvitrificado.com/public/assets/vitrificado-logo.png"
-        supplier_data = self.db.query(SupplierModel).filter(SupplierModel.id == data.supplier_id).first()
+        supplier_name = self.shopping_supplier_name(data)
+        greeting = f"Estimados {html.escape(supplier_name)}," if supplier_name else "Estimados,"
 
         html = f"""
         <html>
@@ -1589,7 +1575,7 @@ class TemplateClass:
         </div>
 
         <div style="text-align: justify; font-size: 12px;">
-            Estimados,
+            {greeting}
 
             Junto con saludarles cordialmente, les informamos que adjunto a este correo encontrarán un nuevo pedido generado desde nuestra plataforma de gestión interna.
 
@@ -1637,7 +1623,7 @@ class TemplateClass:
         </div>
 
         <div style="text-align: justify; font-size: 12px;">
-            Dear Berger-Seidle team,
+            Dear supplier team,
 
             We warmly greet you and inform you that attached to this email you will find a new order generated from our internal management platform.
 

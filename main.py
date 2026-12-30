@@ -13,6 +13,7 @@ from app.backend.routers.locations import locations
 from app.backend.routers.products import products
 from app.backend.routers.files import files
 from app.backend.routers.suppliers import suppliers
+from app.backend.routers.currencies import currencies
 from app.backend.routers.categories import categories
 from app.backend.routers.unit_measures import unit_measures
 from app.backend.routers.inventories import inventories
@@ -35,9 +36,15 @@ from app.backend.routers.error_logs import error_logs
 from app.backend.classes.error_log_class import ErrorLogClass
 from app.backend.mcp.server import router as mcp_router
 from app.backend.mcp.oauth import router as mcp_oauth_router
+from app.backend.db.database import ensure_shopping_schema
 
 app = FastAPI(root_path="/api")
 application = app
+
+
+@app.on_event("startup")
+def ensure_schema_on_startup():
+    ensure_shopping_schema()
 
 
 def _client_ip(request: Request) -> str | None:
@@ -138,6 +145,7 @@ app.include_router(locations)
 app.include_router(products)
 app.include_router(files)
 app.include_router(suppliers)
+app.include_router(currencies)
 app.include_router(categories)
 app.include_router(unit_measures)
 app.include_router(inventories)

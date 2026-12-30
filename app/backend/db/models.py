@@ -37,8 +37,11 @@ class ShoppingModel(Base):
     supplier_id = Column(Integer)
     prepaid_status_id = Column(Integer)
     status_id = Column(Integer)
+    shopping_type_id = Column(Integer, default=1)
+    currency_id = Column(Integer)
     shopping_number = Column(Integer)
     email = Column(String(255))
+    supplier_phone = Column(String(50))
     second_email = Column(String(255))
     third_email = Column(String(255))
     customs_company_email = Column(String(255))
@@ -96,6 +99,14 @@ class ShoppingProductModel(Base):
     added_date = Column(DateTime())
     updated_date = Column(DateTime())
 
+class CurrencyModel(Base):
+    __tablename__ = 'currencies'
+
+    currency_id = Column(Integer, primary_key=True, autoincrement=True)
+    currency = Column(String(50), nullable=False)
+    currency_symbol = Column(String(10), nullable=False)
+
+
 class SupplierModel(Base):
     __tablename__ = 'suppliers'
 
@@ -103,6 +114,8 @@ class SupplierModel(Base):
     identification_number = Column(String(255))
     supplier = Column(String(255))
     address = Column(Text())
+    supplier_type_id = Column(Integer, default=2)
+    currency_id = Column(Integer)
     added_date = Column(DateTime())
     updated_date = Column(DateTime())
 

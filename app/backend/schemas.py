@@ -108,6 +108,8 @@ class StoreSupplier(BaseModel):
     identification_number: str
     supplier: str
     address: str
+    supplier_type_id: Optional[int] = 2
+    currency_id: Optional[int] = None
 
 class StoreUnitMeasure(BaseModel):
     unit_measure: str
@@ -269,6 +271,8 @@ class UpdateSupplier(BaseModel):
     identification_number: str
     supplier: str
     address: str
+    supplier_type_id: Optional[int] = 2
+    currency_id: Optional[int] = None
 
 class AddAdjustmentInput(BaseModel):
     user_id: int
@@ -670,11 +674,13 @@ class ShoppingCreateInput(BaseModel):
     shopping_number: Optional[str] = None
     products: List[ShoppingProductInput]
     total: float
-    email: str
+    email: Optional[str] = ""
     prepaid_status_id: Optional[int] = None
     second_email: Optional[str] = None
     third_email: Optional[str] = None
+    supplier_phone: Optional[str] = None
     supplier_id: int
+    shopping_type_id: Optional[int] = 1
 
     @validator('shopping_number', pre=True)
     def convert_shopping_number(cls, v):

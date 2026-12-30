@@ -162,7 +162,8 @@ def store_shopping(data: ShoppingCreateInput, db: Session = Depends(get_db)):
     shopping_data = ShoppingClass(db).store(data)
     shopping_id = shopping_data["shopping_id"]
     email_result = ShoppingClass(db).send_order_emails(shopping_id, trigger_source="store")
-    return {"message": {"shopping": shopping_data, "email": email_result}}
+    whatsapp_result = ShoppingClass(db).send_supplier_whatsapp(shopping_id)
+    return {"message": {"shopping": shopping_data, "email": email_result, "whatsapp": whatsapp_result}}
 
 @shoppings.get("/test")
 def test(db: Session = Depends(get_db)):

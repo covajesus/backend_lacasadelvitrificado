@@ -6,6 +6,7 @@ from app.backend.db.models import (
     ShoppingModel,
     ShoppingProductModel,
     SupplierModel,
+    CurrencyModel,
     LotModel,
     ProductModel,
     UnitMeasureModel,
@@ -30,10 +31,80 @@ from sqlalchemy import or_, and_, func
 SHOPPING_EMAIL_SENDER = "bergerseidle@vitrificadoschile.com"
 SHOPPING_EMAIL_SENDER_NAME = "La Casa del Vitrificado"
 SHOPPING_EMAIL_PASSWORD = "bhva zicx wfub duxg"
+SHOPPING_TYPE_INTERNATIONAL = 1
+SHOPPING_TYPE_NATIONAL = 2
+
+
+def normalize_shopping_type_id(value):
+    try:
+        type_id = int(value)
+    except (TypeError, ValueError):
+        return SHOPPING_TYPE_INTERNATIONAL
+    if type_id in (SHOPPING_TYPE_INTERNATIONAL, SHOPPING_TYPE_NATIONAL):
+        return type_id
+    return SHOPPING_TYPE_INTERNATIONAL
+
 
 class ShoppingClass:
     def __init__(self, db):
         self.db = db
+
+    def _shopping_type_id(self, shopping):
+        return normalize_shopping_type_id(getattr(shopping, "shopping_type_id", None))
+
+    def _is_national(self, shopping):
+        return self._shopping_type_id(shopping) == SHOPPING_TYPE_NATIONAL
+
+    def _currency_id_for_supplier(self, supplier):
+        if supplier and getattr(supplier, "currency_id", None):
+            return int(supplier.currency_id)
+        default_code = "EUR" if supplier and int(getattr(supplier, "supplier_type_id", 2) or 2) == 1 else "CLP"
+        currency = (
+            self.db.query(CurrencyModel.currency_id)
+            .filter(CurrencyModel.currency == default_code)
+            .first()
+        )
+        return int(currency.currency_id) if currency else None
+
+    def _currency_payload(self, shopping):
+        currency_id = getattr(shopping, "currency_id", None)
+        currency = getattr(shopping, "currency", None)
+        currency_symbol = getattr(shopping, "currency_symbol", None)
+        if currency_id and currency and currency_symbol:
+            return {
+                "currency_id": int(currency_id),
+                "currency": currency,
+                "currency_symbol": currency_symbol,
+            }
+        resolved_id = currency_id
+        if not resolved_id and getattr(shopping, "supplier_id", None):
+            supplier = self.db.query(SupplierModel).filter(SupplierModel.id == shopping.supplier_id).first()
+            resolved_id = self._currency_id_for_supplier(supplier)
+        currency_row = None
+        if resolved_id:
+            currency_row = (
+                self.db.query(CurrencyModel)
+                .filter(CurrencyModel.currency_id == resolved_id)
+                .first()
+            )
+        if currency_row:
+            return {
+                "currency_id": int(currency_row.currency_id),
+                "currency": currency_row.currency,
+                "currency_symbol": currency_row.currency_symbol,
+            }
+        fallback_symbol = "$" if self._is_national(shopping) else "€"
+        fallback_code = "CLP" if self._is_national(shopping) else "EUR"
+        return {
+            "currency_id": resolved_id,
+            "currency": fallback_code,
+            "currency_symbol": fallback_symbol,
+        }
+
+    def _merchandise_fx(self, shopping):
+        if self._is_national(shopping):
+            return 1.0
+        return float(shopping.euro_value or 1)
 
     def list_all(self):
         try:
@@ -43,12 +114,20 @@ class ShoppingClass:
                     ShoppingModel.shopping_number,
                     ShoppingModel.supplier_id,
                     ShoppingModel.status_id,
+                    ShoppingModel.shopping_type_id,
+                    ShoppingModel.currency_id,
                     ShoppingModel.email,
                     ShoppingModel.total,
                     SupplierModel.supplier,
+                    CurrencyModel.currency,
+                    CurrencyModel.currency_symbol,
                     ShoppingModel.added_date
                 )
                 .join(SupplierModel, SupplierModel.id == ShoppingModel.supplier_id)
+                .outerjoin(
+                    CurrencyModel,
+                    CurrencyModel.currency_id == ShoppingModel.currency_id,
+                )
                 .order_by(ShoppingModel.id.desc())
                 .all()
             )
@@ -58,10 +137,12 @@ class ShoppingClass:
                 "shopping_number": shopping.shopping_number,
                 "supplier_id": shopping.supplier_id,
                 "status_id": shopping.status_id,
+                "shopping_type_id": normalize_shopping_type_id(shopping.shopping_type_id),
                 "email": shopping.email,
                 "total": str(shopping.total),
                 "supplier": shopping.supplier,
-                "added_date": shopping.added_date.strftime("%d-%m-%Y")
+                "added_date": shopping.added_date.strftime("%d-%m-%Y"),
+                **self._currency_payload(shopping),
             } for shopping in data]
 
         except Exception as e:
@@ -74,7 +155,8 @@ class ShoppingClass:
             return "No data found"
 
         try:
-            existing_shopping.status_id = 2
+            # Compra nacional: al confirmar queda finalizada, sin pasos de importación.
+            existing_shopping.status_id = 7 if self._is_national(existing_shopping) else 2
             existing_shopping.updated_date = datetime.utcnow()
 
             self.db.commit()
@@ -295,14 +377,14 @@ class ShoppingClass:
 
         if email_type == "supplier":
             html_supplier = template.generate_shopping_html_for_supplier(data, shopping_id)
-            body = template.english_generate_email_content_html(data)
+            body = template.spanish_generate_email_content_html(data)
             pdf_bytes = template.html_to_pdf_bytes(html_supplier)
             if trigger_source == "update":
-                subject = f"Updated Purchase Order - N° {shopping_number}"
+                subject = f"Orden de Compra Actualizada - N° {shopping_number}"
             elif trigger_source == "resend":
-                subject = f"Purchase Order Resend - N° {shopping_number}"
+                subject = f"Reenvío Orden de Compra - N° {shopping_number}"
             else:
-                subject = f"Purchase Order - N° {shopping_number}"
+                subject = f"Orden de Compra - N° {shopping_number}"
             result_text = email_client.send_email(
                 receiver_email=email,
                 subject=subject,
@@ -326,9 +408,9 @@ class ShoppingClass:
             body = template.spanish_generate_email_content_html(data)
             pdf_bytes = template.html_to_pdf_bytes(html_content)
             if trigger_source == "resend":
-                subject = "Reenvío Purchase Order"
+                subject = f"Reenvío Orden de Compra - N° {shopping_number}"
             else:
-                subject = "Purchase Order"
+                subject = f"Orden de Compra - N° {shopping_number}"
             result_text = email_client.send_email(
                 receiver_email=email,
                 subject=subject,
@@ -380,15 +462,16 @@ class ShoppingClass:
                 trigger_source=trigger_source,
             )
         )
-        results.append(
-            self.send_single_shopping_email(
-                shopping_id,
-                "supplier",
-                data.email or "",
-                trigger_source=trigger_source,
-                cc=cc_emails,
+        if (data.email or "").strip():
+            results.append(
+                self.send_single_shopping_email(
+                    shopping_id,
+                    "supplier",
+                    data.email or "",
+                    trigger_source=trigger_source,
+                    cc=cc_emails,
+                )
             )
-        )
 
         sent = sum(1 for r in results if r["status"] == "success")
         failed = sum(1 for r in results if r["status"] == "failed")
@@ -400,6 +483,52 @@ class ShoppingClass:
             "failed": failed,
             "total": len(results),
             "progress_percent": 100 if results else 0,
+        }
+
+    def send_supplier_whatsapp(self, shopping_id: int) -> dict:
+        shopping = self.db.query(ShoppingModel).filter(ShoppingModel.id == shopping_id).first()
+        if not shopping:
+            return {"status": "error", "message": "Shopping not found"}
+
+        phone = (getattr(shopping, "supplier_phone", None) or "").strip()
+        if not phone:
+            return {"status": "skipped", "message": "Sin teléfono de proveedor"}
+
+        data = self.get_shopping_data(shopping_id)
+        shopping_number = str(data.shopping_number or shopping_id)
+        template = TemplateClass(self.db)
+        pdf_bytes = template.html_to_pdf_bytes(
+            template.generate_shopping_html_for_supplier(data, shopping_id)
+        )
+        message = (
+            f"Hola, les saluda La Casa del Vitrificado. "
+            f"Les enviamos la orden de compra N° {shopping_number}. "
+            f"El PDF adjunto tiene el detalle de los productos solicitados. "
+            f"Quedamos atentos a su confirmación."
+        )
+
+        from app.backend.classes.whatsapp_class import WhatsAppClass
+
+        whatsapp = WhatsAppClass(self.db)
+        text_response = whatsapp.send_autoreply(phone, message)
+        pdf_result = whatsapp.send_pdf_document(
+            phone,
+            pdf_bytes,
+            f"orden_compra_{shopping_number}.pdf",
+            caption=f"Orden de compra N° {shopping_number}",
+        )
+        text_ok = getattr(text_response, "status_code", None) == 200
+        pdf_ok = isinstance(pdf_result, dict) and pdf_result.get("status") == "success"
+        if text_ok or pdf_ok:
+            return {
+                "status": "success",
+                "message": "WhatsApp enviado al proveedor",
+                "pdf": pdf_result,
+            }
+        return {
+            "status": "error",
+            "message": "No se pudo enviar el WhatsApp al proveedor",
+            "pdf": pdf_result,
         }
 
     def send_customs_email(
@@ -493,12 +622,20 @@ class ShoppingClass:
                     ShoppingModel.shopping_number,
                     ShoppingModel.supplier_id,
                     ShoppingModel.status_id,
+                    ShoppingModel.shopping_type_id,
+                    ShoppingModel.currency_id,
                     ShoppingModel.email,
                     ShoppingModel.total,
                     SupplierModel.supplier,
+                    CurrencyModel.currency,
+                    CurrencyModel.currency_symbol,
                     ShoppingModel.added_date
                 )
                 .join(SupplierModel, SupplierModel.id == ShoppingModel.supplier_id)
+                .outerjoin(
+                    CurrencyModel,
+                    CurrencyModel.currency_id == ShoppingModel.currency_id,
+                )
                 .order_by(ShoppingModel.id.desc())
             )
 
@@ -519,10 +656,12 @@ class ShoppingClass:
                     "shopping_number": shopping.shopping_number,
                     "supplier_id": shopping.supplier_id,
                     "status_id": shopping.status_id,
+                    "shopping_type_id": normalize_shopping_type_id(shopping.shopping_type_id),
                     "email": shopping.email,
                     "total": str(shopping.total),
                     "supplier": shopping.supplier,
-                    "added_date": shopping.added_date.strftime("%d-%m-%Y")
+                    "added_date": shopping.added_date.strftime("%d-%m-%Y"),
+                    **self._currency_payload(shopping),
                 } for shopping in data]
 
                 return {
@@ -541,10 +680,12 @@ class ShoppingClass:
                     "shopping_number": shopping.shopping_number,
                     "supplier_id": shopping.supplier_id,
                     "status_id": shopping.status_id,
+                    "shopping_type_id": normalize_shopping_type_id(shopping.shopping_type_id),
                     "email": shopping.email,
                     "total": str(shopping.total),
                     "supplier": shopping.supplier,
-                    "added_date": shopping.added_date.strftime("%d-%m-%Y")
+                    "added_date": shopping.added_date.strftime("%d-%m-%Y"),
+                    **self._currency_payload(shopping),
                 } for shopping in data]
 
                 return serialized_data
@@ -561,13 +702,21 @@ class ShoppingClass:
                     ShoppingModel.shopping_number,
                     ShoppingModel.supplier_id,
                     ShoppingModel.status_id,
+                    ShoppingModel.shopping_type_id,
+                    ShoppingModel.currency_id,
                     ShoppingModel.prepaid_status_id,
                     ShoppingModel.email,
                     ShoppingModel.total,
                     SupplierModel.supplier,
+                    CurrencyModel.currency,
+                    CurrencyModel.currency_symbol,
                     ShoppingModel.added_date
                 )
                 .join(SupplierModel, SupplierModel.id == ShoppingModel.supplier_id)
+                .outerjoin(
+                    CurrencyModel,
+                    CurrencyModel.currency_id == ShoppingModel.currency_id,
+                )
                 .order_by(ShoppingModel.id.desc())
             )
 
@@ -578,11 +727,13 @@ class ShoppingClass:
                 "shopping_number": shopping.shopping_number,
                 "supplier_id": shopping.supplier_id,
                 "status_id": shopping.status_id,
+                "shopping_type_id": normalize_shopping_type_id(shopping.shopping_type_id),
                 "prepaid_status_id": shopping.prepaid_status_id,
                 "email": shopping.email,
                 "total": str(shopping.total),
                 "supplier": shopping.supplier,
-                "added_date": shopping.added_date.strftime("%d-%m-%Y")
+                "added_date": shopping.added_date.strftime("%d-%m-%Y"),
+                **self._currency_payload(shopping),
             } for shopping in data]
 
             return serialized_data
@@ -889,6 +1040,8 @@ class ShoppingClass:
                 "shopping_number": data_query.shopping_number,
                 "supplier_id": data_query.supplier_id,
                 "status_id": data_query.status_id,
+                "shopping_type_id": self._shopping_type_id(data_query),
+                **self._currency_payload(data_query),
                 "email": data_query.email,
                 "second_email": getattr(data_query, "second_email", None),
                 "third_email": getattr(data_query, "third_email", None),
@@ -1043,14 +1196,20 @@ class ShoppingClass:
 
     def store(self, data):
         try:
+            supplier = self.db.query(SupplierModel).filter(SupplierModel.id == data.supplier_id).first()
+            supplier_type_id = int(getattr(supplier, "supplier_type_id", None) or 2) if supplier else 2
+            shopping_type_id = 1 if supplier_type_id == 1 else 2
             new_shopping = ShoppingModel(
                     shopping_number=data.shopping_number,
                     supplier_id=data.supplier_id,
                     email=data.email,
+                    supplier_phone=getattr(data, "supplier_phone", None),
                     second_email=getattr(data, "second_email", None),
                     third_email=getattr(data, "third_email", None),
                     prepaid_status_id=data.prepaid_status_id,
-                    status_id=1,
+                    status_id=7 if shopping_type_id == 2 else 1,
+                    shopping_type_id=shopping_type_id,
+                    currency_id=self._currency_id_for_supplier(supplier),
                     total=data.total,
                     added_date=datetime.utcnow(),
                     updated_date=datetime.utcnow()
@@ -1128,6 +1287,8 @@ class ShoppingClass:
             # Actualizar solo los datos que se guardan en la base de datos
             existing_shopping.shopping_number = data.shopping_number
             existing_shopping.supplier_id = data.supplier_id
+            supplier = self.db.query(SupplierModel).filter(SupplierModel.id == data.supplier_id).first()
+            existing_shopping.currency_id = self._currency_id_for_supplier(supplier)
             existing_shopping.email = data.email
             existing_shopping.second_email = getattr(data, "second_email", None)
             existing_shopping.third_email = getattr(data, "third_email", None)
@@ -1197,6 +1358,7 @@ class ShoppingClass:
 
             # Obtener el exchange_rate para convertir euros a pesos
             exchange_rate = shopping.exchange_rate or 1
+            merchandise_fx = self._merchandise_fx(shopping)
 
             # Obtener el producto y su final_unit_cost del shopping
             shopping_product = (
@@ -1239,25 +1401,28 @@ class ShoppingClass:
             
             # Calcular el total de costos de envío multiplicando cada campo por su valor en dólares
             # y convirtiendo a pesos, luego sumando la comisión (que ya está en pesos)
-            total_shipping_costs = (
-                (shopping.maritime_freight or 0) * (shopping.maritime_freight_dollar or 0) * dollar_exchange_rate +
-                (shopping.merchandise_insurance or 0) * (shopping.merchandise_insurance_dollar or 0) * dollar_exchange_rate +
-                (shopping.manifest_opening or 0) * (shopping.manifest_opening_dollar or 0) * dollar_exchange_rate +
-                (shopping.deconsolidation or 0) * (shopping.deconsolidation_dollar or 0) * dollar_exchange_rate +
-                (shopping.land_freight or 0) * (shopping.land_freight_dollar or 0) * dollar_exchange_rate +
-                (shopping.provision_funds or 0) * (shopping.provision_funds_dollar or 0) * dollar_exchange_rate +
-                (shopping.port_charges or 0) * (shopping.port_charges_dollar or 0) * dollar_exchange_rate +
-                (shopping.tax_explosive_product or 0) * (shopping.tax_explosive_product_dollar or 0) * dollar_exchange_rate +
-                (shopping.honoraries or 0) * (shopping.honoraries_dollar or 0) * dollar_exchange_rate +
-                (shopping.physical_assessment_expenses or 0) * (shopping.physical_assessment_expenses_dollar or 0) * dollar_exchange_rate +
-                (shopping.administrative_expenses or 0) * (shopping.administrative_expenses_dollar or 0) * dollar_exchange_rate +
-                (shopping.folder_processing or 0) * (shopping.folder_processing_dollar or 0) * dollar_exchange_rate +
-                (shopping.valija_expenses or 0) * (shopping.valija_expenses_dollar or 0) * dollar_exchange_rate +
-                (shopping.commission or 0)  # La comisión ya está en pesos, no se multiplica
-            )
+            if self._is_national(shopping):
+                total_shipping_costs = 0
+            else:
+                total_shipping_costs = (
+                    (shopping.maritime_freight or 0) * (shopping.maritime_freight_dollar or 0) * dollar_exchange_rate +
+                    (shopping.merchandise_insurance or 0) * (shopping.merchandise_insurance_dollar or 0) * dollar_exchange_rate +
+                    (shopping.manifest_opening or 0) * (shopping.manifest_opening_dollar or 0) * dollar_exchange_rate +
+                    (shopping.deconsolidation or 0) * (shopping.deconsolidation_dollar or 0) * dollar_exchange_rate +
+                    (shopping.land_freight or 0) * (shopping.land_freight_dollar or 0) * dollar_exchange_rate +
+                    (shopping.provision_funds or 0) * (shopping.provision_funds_dollar or 0) * dollar_exchange_rate +
+                    (shopping.port_charges or 0) * (shopping.port_charges_dollar or 0) * dollar_exchange_rate +
+                    (shopping.tax_explosive_product or 0) * (shopping.tax_explosive_product_dollar or 0) * dollar_exchange_rate +
+                    (shopping.honoraries or 0) * (shopping.honoraries_dollar or 0) * dollar_exchange_rate +
+                    (shopping.physical_assessment_expenses or 0) * (shopping.physical_assessment_expenses_dollar or 0) * dollar_exchange_rate +
+                    (shopping.administrative_expenses or 0) * (shopping.administrative_expenses_dollar or 0) * dollar_exchange_rate +
+                    (shopping.folder_processing or 0) * (shopping.folder_processing_dollar or 0) * dollar_exchange_rate +
+                    (shopping.valija_expenses or 0) * (shopping.valija_expenses_dollar or 0) * dollar_exchange_rate +
+                    (shopping.commission or 0)  # La comisión ya está en pesos, no se multiplica
+                )
 
-            # Obtener euro_value del shopping
-            euro_value = shopping.euro_value or 1
+            # Compra nacional: el costo ya está en pesos. Internacional: euros × valor del euro.
+            euro_value = merchandise_fx
             
             # Verificar si tiene prepago y obtener descuento
             has_prepaid = shopping.prepaid_status_id == 1 if shopping.prepaid_status_id else False
@@ -1526,10 +1691,10 @@ class ShoppingClass:
                 else 0.0
             )
             prepaid_mult = (1.0 - prepaid_discount / 100.0) if has_prepaid else 1.0
-            euro_value = float(shopping.euro_value or 0)
+            euro_value = self._merchandise_fx(shopping)
 
             if basis == "simulator":
-                total_customs = self._total_customs_expenses_clp_simulator(shopping)
+                total_customs = 0.0 if self._is_national(shopping) else self._total_customs_expenses_clp_simulator(shopping)
 
                 rows = (
                     self.db.query(
